@@ -63,7 +63,7 @@ nix build
 
 ### From source
 
-You need Zig 0.17 and MuPDF from Homebrew:
+You need Zig 0.17 and MuPDF from Homebrew. SQLite comes with macOS.
 
 ```sh
 brew install mupdf
@@ -94,6 +94,7 @@ rdr <file> [page]
 | `+` / `-` | Zoom in / out |
 | `=` | Fit width |
 | `Tab` | Open the index |
+| `:` | Open the command line |
 | `Esc` | Clear the selection |
 | `q` / `Ctrl-c` | Quit |
 
@@ -111,6 +112,45 @@ The mouse wheel scrolls. Drag to select text; when you release, rdr copies it to
 | `Enter` / `Space` | Jump to the entry |
 | `Tab` / `Esc` | Close the index |
 | `q` / `Ctrl-c` | Quit |
+
+### Command line
+
+`:` opens a command line on the status row, as in zathura.
+
+| Command | Action |
+| --- | --- |
+| `:bmark <name>` | Bookmark the top of the screen, or move an existing bookmark there |
+| `:bjump <name>` | Jump to a bookmark |
+| `:bdelete <name>` | Delete a bookmark |
+| `:blist` | List the bookmarks |
+| `:<number>` | Go to a page |
+| `:q` / `:quit` | Quit |
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Run the command |
+| `Tab` | Complete a command or bookmark name |
+| `Backspace` | Delete a character; on an empty line, close it |
+| `Ctrl-w` / `Ctrl-u` | Delete a word / the whole line |
+| `Esc` / `Ctrl-c` | Close without running |
+
+### Bookmark list
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up |
+| `gg` / `G` | First / last bookmark |
+| `Enter` / `Space` | Jump to the bookmark |
+| `Esc` | Close the list |
+| `q` / `Ctrl-c` | Quit |
+
+## Bookmarks
+
+A bookmark has a name, a page, and a position down that page in points, so it lands on the same line at any zoom.
+
+rdr identifies a document by a BLAKE3 hash of its bytes, not by its path. Bookmarks stay with a file you rename, move, or copy. The last path each document was opened from is kept as well: when a file changes in place, say a LaTeX paper you recompile, rdr sees new bytes at a known path and treats them as a new revision of the same document. A file that is both edited and moved starts without bookmarks.
+
+The hash is computed the first time you use a bookmark command, so opening a file costs nothing extra. Bookmarks live in a SQLite database at `$XDG_DATA_HOME/rdr/rdr.sqlite3`, or `~/.local/share/rdr/rdr.sqlite3` when `XDG_DATA_HOME` is unset. Several rdr windows can use it at once; each command reads the latest rows first.
 
 ## Roadmap
 
@@ -131,8 +171,9 @@ These are the steps toward zathura parity. Checked items work today.
 - [ ] Dual-page view
 - [ ] Reload on file change, automatic and with `R`
 - [ ] Remember the last page of each file
-- [ ] Bookmarks
-- [ ] Command line (`:`) with `:open`, `:goto`, and `:info`
+- [x] Bookmarks that survive renames and in-place edits
+- [x] Command line (`:`) with completion
+- [ ] `:open` and `:info`
 - [ ] Config file with remappable keys
 - [ ] Password-protected PDFs
 - [ ] Presentation mode

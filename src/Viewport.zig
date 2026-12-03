@@ -149,7 +149,7 @@ pub fn apply(self: *Viewport, command: Command) void {
     const line = scroll_cells * self.cell.height;
     const half_page = self.area.height / 2;
     switch (command) {
-        .quit, .open_index => unreachable, // The caller handles them.
+        .quit, .open_index, .open_command_line => unreachable, // The caller handles them.
         .scroll_down => self.scrollDown(line),
         .scroll_up => self.scrollUp(line),
         .half_page_down => self.scrollDown(half_page),

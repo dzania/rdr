@@ -16,12 +16,21 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const sqlite = b.addTranslateC(.{
+        .root_source_file = b.path("src/sqlite.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "shim", .module = shim.createModule() }},
+        .imports = &.{
+            .{ .name = "shim", .module = shim.createModule() },
+            .{ .name = "sqlite3", .module = sqlite.createModule() },
+        },
     });
     if (homebrew) {
         module.addIncludePath(.{ .cwd_relative = mupdf_prefix ++ "/include" });
@@ -35,6 +44,10 @@ pub fn build(b: *std.Build) void {
     // both records one install name twice, and dyld then refuses to start the
     // binary ("duplicate linked dylib").
     module.linkSystemLibrary("mupdf", .{});
+    // macOS ships SQLite in the SDK and Nix adds it through buildInputs.
+    // pkg-config is skipped: it would find Homebrew's keg-only sqlite.pc,
+    // whose paths can be left unsubstituted.
+    module.linkSystemLibrary("sqlite3", .{ .use_pkg_config = .no });
 
     const exe = b.addExecutable(.{ .name = "rdr", .root_module = module });
     b.installArtifact(exe);

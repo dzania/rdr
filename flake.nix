@@ -28,7 +28,10 @@
           };
 
           nativeBuildInputs = [ pkgs.zig_0_17.hook ];
-          buildInputs = [ pkgs.mupdf ];
+          buildInputs = [
+            pkgs.mupdf
+            pkgs.sqlite
+          ];
 
           # The Zig hook adds -Dcpu=baseline and --release=safe.
           zigBuildFlags = [ "-Dhomebrew=false" ];
