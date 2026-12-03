@@ -161,25 +161,18 @@ pub fn transmit(out: *Writer, medium: Medium, id: ImageId, image: Image, respons
 }
 
 /// Shows `rect` of image `id` at the cursor, at native pixel size, without
-/// moving the cursor. Placement id 1 is reused, so the terminal replaces the
-/// image's previous placement without flicker.
-pub fn place(out: *Writer, id: ImageId, rect: Rect) Writer.Error!void {
-    try out.print("\x1b_Ga=p,i={d},p=1,x={d},y={d},w={d},h={d},C=1,q=2\x1b\\", .{
-        @backingInt(id), rect.x, rect.y, rect.width, rect.height,
-    });
-}
-
-/// Shows `rect` of image `id` like `place`, but as placement `placement`,
-/// shifted right and down by `offset_x` and `offset_y` pixels within the
-/// cursor's cell, and above images with a lower `z`.
-pub fn placeOverlay(out: *Writer, id: ImageId, placement: u32, rect: Rect, offset: Offset) Writer.Error!void {
+/// moving the cursor, as placement `placement`, shifted right and down by
+/// `offset.x` and `offset.y` pixels within the cursor's cell, and above
+/// images with a lower `z`. Placing an image again under the same
+/// placement number moves the earlier placement, without flicker.
+pub fn place(out: *Writer, id: ImageId, placement: u32, rect: Rect, offset: Offset) Writer.Error!void {
     assert(placement > 0);
     try out.print("\x1b_Ga=p,i={d},p={d},x={d},y={d},w={d},h={d},X={d},Y={d},z={d},C=1,q=2\x1b\\", .{
         @backingInt(id), placement, rect.x, rect.y, rect.width, rect.height, offset.x, offset.y, offset.z,
     });
 }
 
-/// Where `placeOverlay` puts an image relative to the cursor's cell. kitty
+/// Where `place` puts an image relative to the cursor's cell. kitty
 /// requires `x` and `y` to be smaller than the cell.
 pub const Offset = struct {
     x: u32,

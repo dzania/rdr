@@ -88,7 +88,7 @@ pub fn place(out: *Writer, rect: kitty.Rect, cell_width: u32, cell_height: u32, 
     while (next <= placements_max) : (next += 1) {
         const tile = tiles.next() orelse break;
         try out.print("\x1b[{d};{d}H", .{ tile.row, tile.column });
-        try kitty.placeOverlay(out, .highlight, next, tile.rect, tile.offset);
+        try kitty.place(out, .highlight, next, tile.rect, tile.offset);
     }
     return next;
 }

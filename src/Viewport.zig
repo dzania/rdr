@@ -1,12 +1,19 @@
-//! Which part of which page is on screen, and how commands move it.
+//! Which part of the document is on screen, and how commands move it.
 //!
-//! Pure state with no I/O. Offsets are pixels of the rendered page image.
-//! Scroll limits come from the image on screen, so the caller must call
-//! `fit` with the current page's image after every `apply` and `tick`.
+//! Pure state with no I/O. Pages are stacked top to bottom with `page_gap`
+//! pixels between them, as in zathura's continuous mode, so scrolling runs
+//! from one page into the next. The position is the page at the top of the
+//! pane, `page`, and how far down that page's slot the pane starts, `y`: a
+//! slot is the page image followed by the gap.
 //!
-//! Vertical scrolling within a page is animated: a scroll command adds to
-//! `pending`, and each `tick` moves part of what is left, so the page
-//! glides instead of jumping. Holding a key adds to the same glide.
+//! Page image sizes come from the caller as a `pages` argument with a
+//! `size(page: u32) !Size` method, giving the page's image size at the
+//! current zoom. Only pages on screen or next to it are asked for, so a long
+//! document is never measured whole.
+//!
+//! Vertical scrolling is animated: a scroll command adds to `pending`, and
+//! each `tick` moves part of what is left, so the document glides instead of
+//! jumping. Holding a key adds to the same glide.
 const Viewport = @This();
 
 const std = @import("std");
@@ -23,6 +30,14 @@ pub const zoom_max = 16.0;
 /// Largest page image in bytes. Caps the zoom on large pages so a single
 /// image cannot exhaust the terminal's image quota.
 pub const image_bytes_max = 128 << 20;
+
+/// Pixels between two pages, where the terminal background shows.
+pub const page_gap = 8;
+
+/// Most pages on screen at once. At the lowest zoom a page of ordinary
+/// proportions takes about a quarter of the pane, so this many fill it; any
+/// more stay blank.
+pub const placements_max = 6;
 
 /// Rows moved by `j` and `k`. About zathura's 40 px scroll step at
 /// common font sizes.
@@ -48,25 +63,71 @@ pub const Size = struct {
     height: u32,
 };
 
-/// `rect` of the page image, drawn from the first row at `column` (1-based).
-pub const Crop = struct {
-    column: u32,
-    rect: kitty.Rect,
+/// A position on the pane in pixels from its top-left corner.
+pub const Point = struct {
+    x: u32,
+    y: u32,
 };
 
+/// One page on screen: the part of its image shown, and where.
+pub const Placement = struct {
+    page: u32,
+    /// The shown part of the page image.
+    rect: kitty.Rect,
+    /// The pane pixel where the top-left corner of `rect` is drawn.
+    /// `pane_x` is a whole number of cells, `pane_y` any pixel.
+    pane_x: u32,
+    pane_y: u32,
+
+    /// The image pixel under `point`, clamped to the part shown, so a point
+    /// beside the page or past its edge gives the nearest pixel shown.
+    pub fn imagePoint(self: Placement, point: Point) Point {
+        assert(self.rect.width > 0);
+        assert(self.rect.height > 0);
+        const x = std.math.clamp(point.x, self.pane_x, self.pane_x + self.rect.width - 1) - self.pane_x;
+        const y = std.math.clamp(point.y, self.pane_y, self.pane_y + self.rect.height - 1) - self.pane_y;
+        return .{ .x = self.rect.x + x, .y = self.rect.y + y };
+    }
+
+    /// The part of `rect`, in image pixels, that is on screen, in pane
+    /// pixels. Null if none of it is.
+    pub fn paneRect(self: Placement, rect: kitty.Rect) ?kitty.Rect {
+        const x0 = @max(rect.x, self.rect.x);
+        const y0 = @max(rect.y, self.rect.y);
+        const x1 = @min(rect.x +| rect.width, self.rect.x + self.rect.width);
+        const y1 = @min(rect.y +| rect.height, self.rect.y + self.rect.height);
+        if (x0 >= x1 or y0 >= y1) return null;
+        return .{
+            .x = self.pane_x + x0 - self.rect.x,
+            .y = self.pane_y + y0 - self.rect.y,
+            .width = x1 - x0,
+            .height = y1 - y0,
+        };
+    }
+
+    /// The pane rows the placement covers, as a half-open pixel range.
+    pub fn bottom(self: Placement) u32 {
+        return self.pane_y + self.rect.height;
+    }
+};
+
+/// The page at the top of the pane.
 page: u32,
 page_count: u32,
+/// The page under the middle of the pane, as `layout` last found it: the
+/// one being read, shown in the status line and moved from by `J` and `K`.
+current: u32,
 /// Relative to fit-width: 1.0 makes the page as wide as the pane.
 zoom: f32 = 1.0,
 x: u32 = 0,
+/// Pixels down the top page's slot. `layout` brings it below the slot's
+/// end, moving to later pages.
 y: u32 = 0,
 cell: Size,
 /// The pane above the status line, in pixels.
 area: Size,
-/// The current page's rendered size, as last passed to `fit`.
-image: Size = .{ .width = 0, .height = 0 },
-/// Pixels left to scroll within the page: positive down, negative up.
-/// At most the image height either way.
+/// Pixels left to scroll: positive down, negative up. At most a pane
+/// height either way.
 pending: i64 = 0,
 
 pub fn init(page: u32, page_count: u32, pane: Tty.Size) Viewport {
@@ -74,6 +135,7 @@ pub fn init(page: u32, page_count: u32, pane: Tty.Size) Viewport {
     var viewport: Viewport = .{
         .page = page,
         .page_count = page_count,
+        .current = page,
         .cell = undefined,
         .area = undefined,
     };
@@ -91,48 +153,133 @@ pub fn resize(self: *Viewport, pane: Tty.Size) void {
     };
 }
 
-/// Render scale for the current page, in pixels per point. Lowers `zoom`
-/// when the image would exceed `image_bytes_max`. The result is always
-/// `zoom * fit_width`, so repeated calls return the same value and the page
-/// cache keeps hitting.
-pub fn scale(self: *Viewport, page: Document.PageSize) f32 {
-    const fit_width = @as(f32, @floatFromInt(self.area.width)) / page.width;
-    const scale_max = @sqrt(image_bytes_max / (3 * page.width * page.height));
-    if (self.zoom * fit_width > scale_max) self.zoom = scale_max / fit_width;
-    return self.zoom * fit_width;
+/// Render scale for a page of `size` points: `zoom` times the scale that
+/// makes it as wide as the pane, capped so its image stays within
+/// `image_bytes_max`. Pure, so every caller gets the same value for the
+/// same page and the page cache keeps hitting.
+pub fn scaleOf(zoom: f32, area_width: u32, size: Document.PageSize) f32 {
+    assert(size.width > 0);
+    assert(size.height > 0);
+    const fit_width = @as(f32, @floatFromInt(area_width)) / size.width;
+    const scale_max = @sqrt(image_bytes_max / (3 * size.width * size.height));
+    return @min(zoom * fit_width, scale_max);
 }
 
-/// Records the current page's rendered size, clamps the offsets to it, and
-/// returns the part to show.
-pub fn fit(self: *Viewport, image: Size) Crop {
-    self.image = image;
-    const width = @min(image.width, self.area.width);
-    const height = @min(image.height, self.area.height);
-    self.x = @min(self.x, image.width - width);
-    self.y = @min(self.y, image.height - height);
-    return self.shownCrop();
+/// `scaleOf` at the current zoom. Lowers `zoom` first when it would exceed
+/// the cap for this page, so zooming in past the cap does nothing instead
+/// of piling up steps that zooming out must undo.
+pub fn scale(self: *Viewport, size: Document.PageSize) f32 {
+    const fit_width = @as(f32, @floatFromInt(self.area.width)) / size.width;
+    const capped = scaleOf(self.zoom, self.area.width, size);
+    if (self.zoom * fit_width > capped) self.zoom = capped / fit_width;
+    return scaleOf(self.zoom, self.area.width, size);
 }
 
-/// The part of the image on screen, as `fit` last returned it.
-fn shownCrop(self: Viewport) Crop {
-    assert(self.image.width > 0);
-    assert(self.image.height > 0);
-    const width = @min(self.image.width, self.area.width);
-    const height = @min(self.image.height, self.area.height);
-    assert(self.x + width <= self.image.width);
-    assert(self.y + height <= self.image.height);
+/// Brings the position within the document, so the pane starts on a page
+/// and the end of the last page is never above the pane's bottom, and
+/// returns the pages on screen from top to bottom. Updates `current`.
+pub fn layout(self: *Viewport, pages: anytype, out: *[placements_max]Placement) ![]Placement {
+    assert(self.page < self.page_count);
+    try self.settleForward(pages);
+    _ = try self.clampEnd(pages);
+    const top_size = try pages.size(self.page);
+    // Horizontal scrolling follows the top page; others are cut to fit.
+    self.x = @min(self.x, top_size.width -| self.area.width);
+
+    const area_height: i64 = self.area.height;
+    const centre = @divFloor(area_height, 2);
+    var len: usize = 0;
+    var current: ?u32 = null;
+    var page = self.page;
+    // The pane row of the page's top edge, above the pane at first.
+    var top: i64 = -@as(i64, self.y);
+    while (len < out.len) {
+        const size = if (page == self.page) top_size else try pages.size(page);
+        const bottom = top + size.height;
+        const shown_top = @max(top, 0);
+        const shown_bottom = @min(bottom, area_height);
+        if (shown_top < shown_bottom) {
+            out[len] = self.placement(page, size, top, shown_top, shown_bottom);
+            len += 1;
+            // The first page reaching past the middle, which is the next
+            // page when the middle falls in a gap.
+            if (current == null and bottom > centre) current = page;
+        }
+        top = bottom + page_gap;
+        if (top >= area_height or page + 1 == self.page_count) break;
+        page += 1;
+    }
+    assert(len > 0); // `settleForward` and `clampEnd` leave a page on screen.
+    self.current = current orelse out[len - 1].page;
+    return out[0..len];
+}
+
+fn placement(self: Viewport, page: u32, size: Size, top: i64, shown_top: i64, shown_bottom: i64) Placement {
+    assert(shown_top >= top);
+    assert(shown_top < shown_bottom);
+    const width = @min(size.width, self.area.width);
     return .{
+        .page = page,
+        .rect = .{
+            .x = @min(self.x, size.width - width),
+            .y = @intCast(shown_top - top),
+            .width = width,
+            .height = @intCast(shown_bottom - shown_top),
+        },
         // A page narrower than the pane is centred to the nearest cell.
-        .column = (self.area.width - width) / 2 / self.cell.width + 1,
-        .rect = .{ .x = self.x, .y = self.y, .width = width, .height = height },
+        .pane_x = (self.area.width - width) / 2 / self.cell.width * self.cell.width,
+        .pane_y = @intCast(shown_top),
     };
 }
 
-/// A position on the pane in pixels from its top-left corner.
-pub const Point = struct {
-    x: u32,
-    y: u32,
-};
+/// Moves `page` forward past slots that `y` has scrolled beyond.
+fn settleForward(self: *Viewport, pages: anytype) !void {
+    while (self.page + 1 < self.page_count) {
+        const slot = (try pages.size(self.page)).height + page_gap;
+        if (self.y < slot) return;
+        self.y -= slot;
+        self.page += 1;
+    }
+}
+
+/// Moves up until the end of the last page is at the pane's bottom or
+/// below, or the first page is at the top. True if it moved. Walks at most
+/// the pages that fit on screen: past that the end is not in view.
+fn clampEnd(self: *Viewport, pages: anytype) !bool {
+    const area_height: i64 = self.area.height;
+    var top: i64 = -@as(i64, self.y);
+    var page = self.page;
+    for (0..placements_max) |_| {
+        const bottom = top + (try pages.size(page)).height;
+        if (page + 1 == self.page_count) {
+            if (bottom >= area_height) return false;
+            _ = try self.moveUp(@intCast(area_height - bottom), pages);
+            return true;
+        }
+        top = bottom + page_gap;
+        if (top >= area_height) return false;
+        page += 1;
+    }
+    return false;
+}
+
+/// Moves up `distance` pixels, across pages. True if it stopped early at
+/// the top of the first page.
+fn moveUp(self: *Viewport, distance: u64, pages: anytype) !bool {
+    var left = distance;
+    while (left > self.y) {
+        if (self.page == 0) {
+            self.y = 0;
+            return true;
+        }
+        left -= self.y;
+        self.page -= 1;
+        // The bottom of the previous slot is where this page's top was.
+        self.y = (try pages.size(self.page)).height + page_gap;
+    }
+    self.y -= @intCast(left);
+    return false;
+}
 
 /// The centre of the cell at 1-based `column` and `row`.
 pub fn cellCentre(self: Viewport, column: u32, row: u32) Point {
@@ -142,42 +289,15 @@ pub fn cellCentre(self: Viewport, column: u32, row: u32) Point {
     };
 }
 
-/// The image pixel under `point`, clamped to the part of the image on
-/// screen, so a point beside the page or on the status line gives the
-/// nearest pixel shown. `fit` must have run.
-pub fn imagePoint(self: Viewport, point: Point) Point {
-    const shown = self.shownCrop();
-    const left = (shown.column - 1) * self.cell.width;
-    const x = std.math.clamp(point.x, left, left + shown.rect.width - 1) - left;
-    const y = @min(point.y, shown.rect.height - 1);
-    return .{ .x = shown.rect.x + x, .y = shown.rect.y + y };
-}
-
-/// The part of `rect`, in image pixels, that is on screen, in pane pixels.
-/// Null if none of it is. `fit` must have run.
-pub fn paneRect(self: Viewport, rect: kitty.Rect) ?kitty.Rect {
-    const shown = self.shownCrop();
-    const x0 = @max(rect.x, shown.rect.x);
-    const y0 = @max(rect.y, shown.rect.y);
-    const x1 = @min(rect.x +| rect.width, shown.rect.x + shown.rect.width);
-    const y1 = @min(rect.y +| rect.height, shown.rect.y + shown.rect.height);
-    if (x0 >= x1 or y0 >= y1) return null;
-    const left = (shown.column - 1) * self.cell.width;
-    const result: kitty.Rect = .{ .x = left + x0 - shown.rect.x, .y = y0 - shown.rect.y, .width = x1 - x0, .height = y1 - y0 };
-    assert(result.x + result.width <= self.area.width);
-    assert(result.y + result.height <= self.area.height);
-    return result;
-}
-
 pub fn apply(self: *Viewport, command: Command) void {
     const line = line_rows * self.cell.height;
     const half_page = self.area.height / 2;
     switch (command) {
         .quit, .open_index, .open_command_line => unreachable, // The caller handles them.
-        .scroll_down => return self.scrollDown(line),
-        .scroll_up => return self.scrollUp(line),
-        .half_page_down => return self.scrollDown(half_page),
-        .half_page_up => return self.scrollUp(half_page),
+        .scroll_down => return self.addPending(line),
+        .scroll_up => return self.addPending(-@as(i64, line)),
+        .half_page_down => return self.addPending(half_page),
+        .half_page_up => return self.addPending(-@as(i64, half_page)),
         else => {},
     }
     // Anything else ends a glide, so it cannot carry on from a new place.
@@ -193,8 +313,8 @@ pub fn apply(self: *Viewport, command: Command) void {
         => unreachable, // Handled above.
         .scroll_left => self.x -|= scroll_columns * self.cell.width,
         .scroll_right => self.x +|= scroll_columns * self.cell.width,
-        .next_page => self.goTo(@min(self.page + 1, self.page_count - 1)),
-        .previous_page => self.goTo(self.page -| 1),
+        .next_page => self.goTo(@min(self.current + 1, self.page_count - 1)),
+        .previous_page => self.goTo(self.current -| 1),
         .first_page => self.goTo(0),
         .last_page => self.goTo(self.page_count - 1),
         .zoom_in => self.setZoom(self.zoom * zoom_step),
@@ -208,40 +328,14 @@ pub fn apply(self: *Viewport, command: Command) void {
 
 /// One wheel report: a smaller step than `j` and `k`.
 pub fn wheel(self: *Viewport, up: bool) void {
-    const step = wheel_rows * self.cell.height;
-    if (up) self.scrollUp(step) else self.scrollDown(step);
-}
-
-/// Glides down the page, or moves to the top of the next page when already
-/// at the bottom with nothing pending, so holding `j` pauses at each page
-/// end before turning.
-fn scrollDown(self: *Viewport, step: u32) void {
-    const y_max = self.image.height -| self.area.height;
-    if (self.y < y_max or self.pending > 0) {
-        self.addPending(step);
-    } else if (self.page + 1 < self.page_count) {
-        self.pending = 0;
-        self.page += 1;
-        self.y = 0;
-    }
-}
-
-/// Glides up the page, or moves to the bottom of the previous page when
-/// already at the top with nothing pending.
-fn scrollUp(self: *Viewport, step: u32) void {
-    if (self.y > 0 or self.pending < 0) {
-        self.addPending(-@as(i64, step));
-    } else if (self.page > 0) {
-        self.pending = 0;
-        self.page -= 1;
-        self.y = std.math.maxInt(u32); // `fit` clamps it to the bottom.
-    }
+    const step: i64 = wheel_rows * self.cell.height;
+    self.addPending(if (up) -step else step);
 }
 
 fn addPending(self: *Viewport, delta: i64) void {
-    // Bounded: scrolling stops at the page edge anyway, and an unbounded
-    // sum from a held key would keep gliding long after release.
-    const limit: i64 = self.image.height;
+    // Bounded, so a held key cannot queue a glide that runs on long after
+    // it is released.
+    const limit: i64 = self.area.height;
     self.pending = std.math.clamp(self.pending + delta, -limit, limit);
 }
 
@@ -255,44 +349,45 @@ pub fn animating(self: Viewport) bool {
     return self.pending != 0;
 }
 
-/// Moves part of the pending distance, stopping at the page edges.
-pub fn tick(self: *Viewport) void {
+/// Moves part of the pending distance, across pages, stopping at the
+/// start and end of the document.
+pub fn tick(self: *Viewport, pages: anytype) !void {
     if (self.pending == 0) return;
     const distance = @abs(self.pending);
     const move = @max(1, distance * ease_numerator / ease_denominator);
     assert(move <= distance);
     if (self.pending > 0) {
-        const room = (self.image.height -| self.area.height) -| self.y;
-        if (move >= room) {
-            self.y += room;
+        self.y +|= @intCast(@min(move, std.math.maxInt(u32)));
+        try self.settleForward(pages);
+        if (try self.clampEnd(pages)) {
             self.pending = 0;
         } else {
-            self.y += @intCast(move);
             self.pending -= @intCast(move);
         }
     } else {
-        if (move >= self.y) {
-            self.y = 0;
+        if (try self.moveUp(move, pages)) {
             self.pending = 0;
         } else {
-            self.y -= @intCast(move);
             self.pending += @intCast(move);
         }
     }
 }
 
+/// Shows `page` from its top.
 fn goTo(self: *Viewport, page: u32) void {
     assert(page < self.page_count);
-    if (page != self.page) self.y = 0;
     self.page = page;
+    self.current = page;
+    self.y = 0;
 }
 
-/// Shows `page` from `y` pixels down its image at the current zoom. `fit`
-/// clamps `y` to the image.
+/// Shows `page` from `y` pixels down its image at the current zoom.
+/// `layout` keeps the end of the document from rising above the bottom.
 pub fn jump(self: *Viewport, page: u32, y: u32) void {
     assert(page < self.page_count);
     self.pending = 0;
     self.page = page;
+    self.current = page;
     self.y = y;
 }
 
@@ -307,95 +402,203 @@ fn setZoom(self: *Viewport, zoom: f32) void {
 
 const testing = std.testing;
 
+/// Fixed page sizes, as `layout` and `tick` ask for them.
+const TestPages = struct {
+    sizes: []const Size,
+
+    pub fn size(self: TestPages, page: u32) error{}!Size {
+        return self.sizes[page];
+    }
+};
+
 /// A 100x200 px page area: 10 columns and 10 page rows of 10x20 px cells.
-fn testViewport(page: u32) Viewport {
+fn testViewport(page: u32, page_count: u32) Viewport {
     const pane: Tty.Size = .{ .rows = 11, .cols = 10, .cell_width = 10, .cell_height = 20 };
-    return .init(page, 5, pane);
+    return .init(page, page_count, pane);
 }
 
-/// Runs the glide to its end, refitting each frame as `App` does, and
-/// returns the frames it took.
-fn settle(viewport: *Viewport) usize {
+/// Five pages of `size`.
+fn uniform(size: Size) [5]Size {
+    return @splat(size);
+}
+
+fn layoutOf(viewport: *Viewport, pages: TestPages) ![]Placement {
+    const state = struct {
+        var out: [placements_max]Placement = undefined;
+    };
+    return viewport.layout(pages, &state.out);
+}
+
+/// Runs the glide to its end and returns the frames it took.
+fn settle(viewport: *Viewport, pages: TestPages) !usize {
     var frames: usize = 0;
     while (viewport.animating()) : (frames += 1) {
-        assert(frames < 1000);
-        viewport.tick();
-        _ = viewport.fit(viewport.image);
+        try testing.expect(frames < 1000);
+        try viewport.tick(pages);
     }
+    _ = try layoutOf(viewport, pages);
     return frames;
 }
 
 test "the status line row is not part of the area" {
-    const viewport = testViewport(0);
+    const viewport = testViewport(0, 1);
     try testing.expectEqual(Size{ .width = 100, .height = 200 }, viewport.area);
 }
 
-test "scrolling down stops at the page bottom, then turns the page" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 100, .height = 350 });
-    viewport.apply(.half_page_down);
-    _ = settle(&viewport);
-    try testing.expectEqual(100, viewport.y);
-    viewport.apply(.half_page_down);
-    _ = settle(&viewport);
-    try testing.expectEqual(150, viewport.y);
-    try testing.expectEqual(0, viewport.page);
-    viewport.apply(.scroll_down);
+test "one page fills the pane from its top" {
+    var viewport = testViewport(0, 5);
+    const sizes = uniform(.{ .width = 100, .height = 300 });
+    const placements = try layoutOf(&viewport, .{ .sizes = &sizes });
+    try testing.expectEqual(1, placements.len);
+    try testing.expectEqual(Placement{
+        .page = 0,
+        .rect = .{ .x = 0, .y = 0, .width = 100, .height = 200 },
+        .pane_x = 0,
+        .pane_y = 0,
+    }, placements[0]);
+}
+
+test "scrolling runs from one page into the next with both on screen" {
+    var viewport = testViewport(0, 5);
+    const sizes = uniform(.{ .width = 100, .height = 300 });
+    const pages: TestPages = .{ .sizes = &sizes };
+    // 250 px down: the last 50 px of page 0, the gap, then page 1's top.
+    viewport.y = 250;
+    const placements = try layoutOf(&viewport, pages);
+    try testing.expectEqual(2, placements.len);
+    try testing.expectEqual(Placement{
+        .page = 0,
+        .rect = .{ .x = 0, .y = 250, .width = 100, .height = 50 },
+        .pane_x = 0,
+        .pane_y = 0,
+    }, placements[0]);
+    try testing.expectEqual(Placement{
+        .page = 1,
+        .rect = .{ .x = 0, .y = 0, .width = 100, .height = 142 },
+        .pane_x = 0,
+        .pane_y = 50 + page_gap,
+    }, placements[1]);
+    // Page 1 holds the middle of the pane.
+    try testing.expectEqual(1, viewport.current);
+}
+
+test "a glide crosses pages and counts the gap" {
+    var viewport = testViewport(0, 5);
+    const sizes = uniform(.{ .width = 100, .height = 300 });
+    const pages: TestPages = .{ .sizes = &sizes };
+    viewport.y = 280;
+    viewport.apply(.scroll_down); // 40 px.
+    _ = try settle(&viewport, pages);
     try testing.expectEqual(1, viewport.page);
+    try testing.expectEqual(280 + 40 - (300 + page_gap), viewport.y);
+    // And back up across the same boundary.
+    viewport.apply(.scroll_up);
+    _ = try settle(&viewport, pages);
+    try testing.expectEqual(0, viewport.page);
+    try testing.expectEqual(280, viewport.y);
+}
+
+test "the document starts at the top of the first page" {
+    var viewport = testViewport(0, 5);
+    const sizes = uniform(.{ .width = 100, .height = 300 });
+    const pages: TestPages = .{ .sizes = &sizes };
+    viewport.apply(.half_page_up);
+    try testing.expect(try settle(&viewport, pages) <= 1);
+    try testing.expectEqual(0, viewport.page);
     try testing.expectEqual(0, viewport.y);
-    try testing.expect(!viewport.animating());
 }
 
-test "scrolling up from the top shows the bottom of the previous page" {
-    var viewport = testViewport(2);
-    _ = viewport.fit(.{ .width = 100, .height = 300 });
-    viewport.apply(.scroll_up);
-    try testing.expectEqual(1, viewport.page);
-    const crop = viewport.fit(.{ .width = 100, .height = 300 });
-    try testing.expectEqual(100, crop.rect.y);
-    try testing.expectEqual(200, crop.rect.height);
-}
-
-test "scrolling stops at the first and last page" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 100, .height = 200 });
-    viewport.apply(.scroll_up);
-    try testing.expectEqual(0, viewport.page);
+test "the document ends with the last page's bottom at the pane's bottom" {
+    var viewport = testViewport(0, 5);
+    const sizes = uniform(.{ .width = 100, .height = 120 });
+    const pages: TestPages = .{ .sizes = &sizes };
     viewport.apply(.last_page);
+    const placements = try layoutOf(&viewport, pages);
+    // Page 4's 120 px end the pane, after the gap and 72 px of page 3.
+    try testing.expectEqual(3, viewport.page);
+    try testing.expectEqual(48, viewport.y);
+    try testing.expectEqual(2, placements.len);
+    try testing.expectEqual(200, placements[1].bottom());
+    try testing.expectEqual(4, viewport.current);
+    // Scrolling on does nothing and ends at once.
     viewport.apply(.scroll_down);
-    viewport.apply(.next_page);
-    try testing.expectEqual(4, viewport.page);
+    try testing.expect(try settle(&viewport, pages) <= 1);
+    try testing.expectEqual(48, viewport.y);
 }
 
-test "page jumps reset the vertical offset" {
-    var viewport = testViewport(1);
-    _ = viewport.fit(.{ .width = 100, .height = 300 });
-    viewport.apply(.scroll_down);
+test "a long last page scrolls to its bottom" {
+    var viewport = testViewport(4, 5);
+    const sizes = uniform(.{ .width = 100, .height = 350 });
+    const pages: TestPages = .{ .sizes = &sizes };
+    for (0..3) |_| viewport.apply(.half_page_down);
+    _ = try settle(&viewport, pages);
+    try testing.expectEqual(4, viewport.page);
+    try testing.expectEqual(150, viewport.y);
+}
+
+test "a document shorter than the pane stays at its top" {
+    var viewport = testViewport(0, 1);
+    const sizes = [_]Size{.{ .width = 100, .height = 120 }};
+    const pages: TestPages = .{ .sizes = &sizes };
+    viewport.apply(.half_page_down);
+    _ = try settle(&viewport, pages);
+    try testing.expectEqual(0, viewport.y);
+    viewport.apply(.last_page);
+    _ = try layoutOf(&viewport, pages);
+    try testing.expectEqual(0, viewport.y);
+}
+
+test "J and K move from the page in the middle" {
+    var viewport = testViewport(0, 5);
+    const sizes = uniform(.{ .width = 100, .height = 300 });
+    const pages: TestPages = .{ .sizes = &sizes };
+    viewport.y = 250;
+    _ = try layoutOf(&viewport, pages);
+    try testing.expectEqual(1, viewport.current);
     viewport.apply(.next_page);
     try testing.expectEqual(2, viewport.page);
     try testing.expectEqual(0, viewport.y);
+    _ = try layoutOf(&viewport, pages);
+    viewport.apply(.previous_page);
+    try testing.expectEqual(1, viewport.page);
     viewport.apply(.first_page);
+    try testing.expectEqual(0, viewport.page);
+    viewport.apply(.previous_page);
     try testing.expectEqual(0, viewport.page);
 }
 
-test "fit clamps horizontal scrolling and centres narrow pages" {
-    var viewport = testViewport(0);
-    for (0..10) |_| viewport.apply(.scroll_right);
-    const wide = viewport.fit(.{ .width = 150, .height = 200 });
-    try testing.expectEqual(50, wide.rect.x);
-    try testing.expectEqual(1, wide.column);
+test "small pages: several on screen, at most placements_max" {
+    var viewport = testViewport(0, 20);
+    const sizes: [20]Size = @splat(.{ .width = 20, .height = 22 });
+    const placements = try layoutOf(&viewport, .{ .sizes = &sizes });
+    try testing.expectEqual(placements_max, placements.len);
+    for (placements, 0..) |shown, index| {
+        try testing.expectEqual(index, shown.page);
+        try testing.expectEqual(index * (22 + page_gap), shown.pane_y);
+        try testing.expectEqual(40, shown.pane_x);
+    }
+}
 
-    const narrow = viewport.fit(.{ .width = 40, .height = 200 });
-    try testing.expectEqual(0, narrow.rect.x);
-    try testing.expectEqual(40, narrow.rect.width);
-    try testing.expectEqual(4, narrow.column);
+test "pages of different widths: the top one scrolls sideways, narrow ones centre" {
+    var viewport = testViewport(0, 2);
+    const sizes = [_]Size{ .{ .width = 150, .height = 150 }, .{ .width = 40, .height = 150 } };
+    const pages: TestPages = .{ .sizes = &sizes };
+    for (0..10) |_| viewport.apply(.scroll_right);
+    const placements = try layoutOf(&viewport, pages);
+    try testing.expectEqual(50, viewport.x);
+    try testing.expectEqual(50, placements[0].rect.x);
+    try testing.expectEqual(100, placements[0].rect.width);
+    try testing.expectEqual(0, placements[1].rect.x);
+    try testing.expectEqual(40, placements[1].rect.width);
+    try testing.expectEqual(30, placements[1].pane_x);
 }
 
 test "zoom keeps the top-left point and fit-width resets it" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 100, .height = 400 });
+    var viewport = testViewport(0, 5);
+    const sizes = uniform(.{ .width = 100, .height = 400 });
+    const pages: TestPages = .{ .sizes = &sizes };
     viewport.apply(.scroll_down);
-    _ = settle(&viewport);
+    _ = try settle(&viewport, pages);
     viewport.apply(.zoom_in);
     try testing.expectApproxEqAbs(1.2, viewport.zoom, 1e-6);
     try testing.expectEqual(48, viewport.y);
@@ -405,7 +608,7 @@ test "zoom keeps the top-left point and fit-width resets it" {
 }
 
 test "scale fits the page width and caps large images" {
-    var viewport = testViewport(0);
+    var viewport = testViewport(0, 1);
     const a4: Document.PageSize = .{ .width = 595, .height = 842 };
     try testing.expectApproxEqAbs(100.0 / 595.0, viewport.scale(a4), 1e-6);
 
@@ -414,142 +617,87 @@ test "scale fits the page width and caps large images" {
     const capped = viewport.scale(huge);
     try testing.expect(viewport.zoom < zoom_max);
     try testing.expectEqual(capped, viewport.scale(huge));
+    try testing.expectEqual(capped, scaleOf(viewport.zoom, viewport.area.width, huge));
     const bytes = 3 * (10 * capped) * (10_000 * capped);
     try testing.expect(bytes <= image_bytes_max * 1.001);
 }
 
-test "jump keeps the horizontal offset and fit clamps the target" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 150, .height = 300 });
+test "jump keeps the horizontal offset and layout keeps the end in place" {
+    var viewport = testViewport(0, 5);
+    const sizes = uniform(.{ .width = 150, .height = 300 });
+    const pages: TestPages = .{ .sizes = &sizes };
     viewport.apply(.scroll_right);
-    viewport.jump(3, 1000);
-    try testing.expectEqual(3, viewport.page);
-    const crop = viewport.fit(.{ .width = 150, .height = 300 });
-    try testing.expectEqual(100, crop.rect.y);
-    try testing.expectEqual(30, crop.rect.x);
-}
-
-test "imagePoint follows the scroll offset and clamps to the crop" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 150, .height = 300 });
-    viewport.apply(.scroll_right);
-    viewport.apply(.scroll_down);
-    _ = settle(&viewport);
-    try testing.expectEqual(Point{ .x = 30 + 12, .y = 40 + 34 }, viewport.imagePoint(.{ .x = 12, .y = 34 }));
-    // The status line row and beyond clamp to the last shown pixel.
-    try testing.expectEqual(Point{ .x = 30 + 99, .y = 40 + 199 }, viewport.imagePoint(.{ .x = 500, .y = 205 }));
-}
-
-test "imagePoint and paneRect account for a centred page" {
-    var viewport = testViewport(0);
-    // 40 px wide in a 100 px area: drawn from column 4, pixel 30.
-    _ = viewport.fit(.{ .width = 40, .height = 100 });
-    try testing.expectEqual(Point{ .x = 0, .y = 0 }, viewport.imagePoint(.{ .x = 0, .y = 0 }));
-    try testing.expectEqual(Point{ .x = 5, .y = 7 }, viewport.imagePoint(.{ .x = 35, .y = 7 }));
-    try testing.expectEqual(Point{ .x = 39, .y = 99 }, viewport.imagePoint(.{ .x = 99, .y = 150 }));
-    const rect = viewport.paneRect(.{ .x = 5, .y = 7, .width = 10, .height = 3 }).?;
-    try testing.expectEqual(kitty.Rect{ .x = 35, .y = 7, .width = 10, .height = 3 }, rect);
-}
-
-test "paneRect clips to the crop and drops what is off screen" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 150, .height = 300 });
-    viewport.apply(.half_page_down);
-    _ = settle(&viewport);
-    // Shown: x 0..100, y 100..300.
-    const clipped = viewport.paneRect(.{ .x = 90, .y = 90, .width = 20, .height = 20 }).?;
-    try testing.expectEqual(kitty.Rect{ .x = 90, .y = 0, .width = 10, .height = 10 }, clipped);
-    try testing.expectEqual(null, viewport.paneRect(.{ .x = 0, .y = 0, .width = 100, .height = 100 }));
-    try testing.expectEqual(null, viewport.paneRect(.{ .x = 100, .y = 150, .width = 50, .height = 10 }));
-    try testing.expectEqual(null, viewport.paneRect(.{ .x = 10, .y = 150, .width = 0, .height = 10 }));
+    viewport.jump(4, 1000);
+    const placements = try layoutOf(&viewport, pages);
+    try testing.expectEqual(4, viewport.page);
+    try testing.expectEqual(100, viewport.y);
+    try testing.expectEqual(30, placements[0].rect.x);
 }
 
 test "a step glides, fast first and easing out" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 100, .height = 1000 });
+    var viewport = testViewport(0, 1);
+    const sizes = [_]Size{.{ .width = 100, .height = 1000 }};
+    const pages: TestPages = .{ .sizes = &sizes };
     viewport.apply(.half_page_down);
     // Nothing moves until the first frame.
     try testing.expectEqual(0, viewport.y);
     try testing.expect(viewport.animating());
     var previous_y: u32 = 0;
     var previous_move: u32 = std.math.maxInt(u32);
+    var first = true;
     while (viewport.animating()) {
-        viewport.tick();
+        try viewport.tick(pages);
         const move = viewport.y - previous_y;
+        if (first) try testing.expectEqual(30, move);
+        first = false;
         try testing.expect(move > 0);
         try testing.expect(move <= previous_move);
         previous_move = move;
         previous_y = viewport.y;
     }
     try testing.expectEqual(100, viewport.y);
-    try testing.expectEqual(30, blk: {
-        var again = testViewport(0);
-        _ = again.fit(.{ .width = 100, .height = 1000 });
-        again.apply(.half_page_down);
-        again.tick();
-        break :blk again.y;
-    });
 }
 
 test "a step settles in a bounded number of frames" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 100, .height = 1000 });
+    var viewport = testViewport(0, 1);
+    const sizes = [_]Size{.{ .width = 100, .height = 1000 }};
     viewport.apply(.scroll_down);
-    try testing.expect(settle(&viewport) <= 15);
+    try testing.expect(try settle(&viewport, .{ .sizes = &sizes }) <= 15);
     try testing.expectEqual(40, viewport.y);
 }
 
-test "held keys add to one glide, capped at the image height" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 100, .height = 1000 });
+test "held keys add to one glide, capped at a pane height" {
+    var viewport = testViewport(0, 1);
+    const sizes = [_]Size{.{ .width = 100, .height = 1000 }};
+    const pages: TestPages = .{ .sizes = &sizes };
     viewport.apply(.scroll_down);
-    viewport.tick();
+    try viewport.tick(pages);
     viewport.apply(.scroll_down);
-    _ = settle(&viewport);
+    _ = try settle(&viewport, pages);
     try testing.expectEqual(80, viewport.y);
-
     for (0..1000) |_| viewport.apply(.scroll_down);
-    try testing.expectEqual(1000, viewport.pending);
-    _ = settle(&viewport);
-    // Stopped at the bottom, without turning the page.
-    try testing.expectEqual(800, viewport.y);
-    try testing.expectEqual(0, viewport.page);
+    try testing.expectEqual(200, viewport.pending);
 }
 
 test "reversing mid-glide cancels out" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 100, .height = 1000 });
+    var viewport = testViewport(0, 1);
+    const sizes = [_]Size{.{ .width = 100, .height = 1000 }};
+    const pages: TestPages = .{ .sizes = &sizes };
     viewport.apply(.half_page_down);
-    _ = settle(&viewport);
+    _ = try settle(&viewport, pages);
     viewport.apply(.scroll_down);
     viewport.apply(.scroll_up);
     try testing.expect(!viewport.animating());
     viewport.apply(.scroll_up);
-    _ = settle(&viewport);
+    _ = try settle(&viewport, pages);
     try testing.expectEqual(60, viewport.y);
 }
 
-test "a glide stops at the top without turning back a page" {
-    var viewport = testViewport(1);
-    _ = viewport.fit(.{ .width = 100, .height = 1000 });
-    viewport.apply(.scroll_down);
-    _ = settle(&viewport);
-    viewport.apply(.half_page_up);
-    _ = settle(&viewport);
-    try testing.expectEqual(0, viewport.y);
-    try testing.expectEqual(1, viewport.page);
-    // The next key at the top turns back.
-    viewport.apply(.scroll_up);
-    try testing.expectEqual(0, viewport.page);
-}
-
 test "page jumps, zoom, jump, and resize end a glide" {
-    var viewport = testViewport(1);
-    _ = viewport.fit(.{ .width = 100, .height = 1000 });
+    var viewport = testViewport(1, 5);
     viewport.apply(.scroll_down);
     viewport.apply(.next_page);
     try testing.expect(!viewport.animating());
-    try testing.expectEqual(0, viewport.y);
     viewport.apply(.scroll_down);
     viewport.apply(.zoom_in);
     try testing.expect(!viewport.animating());
@@ -562,16 +710,42 @@ test "page jumps, zoom, jump, and resize end a glide" {
 }
 
 test "the wheel takes smaller steps than j and k" {
-    var viewport = testViewport(0);
-    _ = viewport.fit(.{ .width = 100, .height = 1000 });
+    var viewport = testViewport(0, 1);
+    const sizes = [_]Size{.{ .width = 100, .height = 1000 }};
+    const pages: TestPages = .{ .sizes = &sizes };
     viewport.wheel(false);
-    _ = settle(&viewport);
+    _ = try settle(&viewport, pages);
     try testing.expectEqual(20, viewport.y);
     viewport.wheel(true);
-    _ = settle(&viewport);
+    _ = try settle(&viewport, pages);
     try testing.expectEqual(0, viewport.y);
-    // At the top, the wheel turns back like `k`.
-    viewport.page = 2;
-    viewport.wheel(true);
-    try testing.expectEqual(1, viewport.page);
+}
+
+test "imagePoint follows the crop and clamps to it" {
+    const shown: Placement = .{
+        .page = 0,
+        .rect = .{ .x = 30, .y = 60, .width = 100, .height = 50 },
+        .pane_x = 0,
+        .pane_y = 58,
+    };
+    try testing.expectEqual(Point{ .x = 30 + 12, .y = 60 + 2 }, shown.imagePoint(.{ .x = 12, .y = 60 }));
+    // Above, below, and right of the placement clamp to its edges.
+    try testing.expectEqual(Point{ .x = 30, .y = 60 }, shown.imagePoint(.{ .x = 0, .y = 0 }));
+    try testing.expectEqual(Point{ .x = 30 + 99, .y = 60 + 49 }, shown.imagePoint(.{ .x = 500, .y = 500 }));
+}
+
+test "paneRect clips to the crop and drops what is off screen" {
+    const shown: Placement = .{
+        .page = 0,
+        .rect = .{ .x = 0, .y = 100, .width = 100, .height = 100 },
+        .pane_x = 30,
+        .pane_y = 50,
+    };
+    try testing.expectEqual(
+        kitty.Rect{ .x = 30 + 90, .y = 50, .width = 10, .height = 10 },
+        shown.paneRect(.{ .x = 90, .y = 90, .width = 20, .height = 20 }).?,
+    );
+    try testing.expectEqual(null, shown.paneRect(.{ .x = 0, .y = 0, .width = 100, .height = 100 }));
+    try testing.expectEqual(null, shown.paneRect(.{ .x = 100, .y = 150, .width = 50, .height = 10 }));
+    try testing.expectEqual(null, shown.paneRect(.{ .x = 10, .y = 150, .width = 0, .height = 10 }));
 }

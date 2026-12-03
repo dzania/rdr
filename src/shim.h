@@ -69,6 +69,10 @@ typedef struct doc_outline_item {
 // outline again. DOC_E_NOMEM is not, so a later call tries again.
 int doc_outline(doc *d, doc_outline_item **items, int *count);
 
+// The size in pixels of the image doc_render makes for page at scale,
+// without rendering it: both round the scaled page bounds the same way.
+int doc_image_size(doc *d, int page, float scale, int *w, int *h);
+
 int doc_render(doc *d, int page, float scale, doc_pixmap *out);
 void doc_pixmap_drop(doc *d, doc_pixmap *pixmap);
 

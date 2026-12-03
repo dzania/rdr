@@ -228,6 +228,31 @@ int doc_outline(doc *d, doc_outline_item **items, int *count) {
     return DOC_OK;
 }
 
+int doc_image_size(doc *d, int page, float scale, int *w, int *h) {
+    fz_context *ctx = d->ctx;
+    fz_page *volatile loaded = NULL;
+    fz_rect bounds = fz_empty_rect;
+    fz_try(ctx) {
+        loaded = fz_load_page(ctx, d->document, page);
+        bounds = fz_bound_page(ctx, loaded);
+    }
+    fz_always(ctx) {
+        fz_drop_page(ctx, loaded);
+    }
+    fz_catch(ctx) {
+        fz_ignore_error(ctx);
+        return DOC_E_PAGE;
+    }
+    // What fz_new_pixmap_from_page does to size its pixmap.
+    fz_irect box = fz_round_rect(fz_transform_rect(bounds, fz_scale(scale, scale)));
+    int width = box.x1 - box.x0;
+    int height = box.y1 - box.y0;
+    if (width < 1 || height < 1) return DOC_E_PAGE;
+    *w = width;
+    *h = height;
+    return DOC_OK;
+}
+
 int doc_render(doc *d, int page, float scale, doc_pixmap *out) {
     fz_context *ctx = d->ctx;
     fz_page *volatile loaded = NULL;

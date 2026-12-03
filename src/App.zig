@@ -32,8 +32,15 @@ viewport: Viewport,
 cache: PageCache = .{},
 /// What `Tty.enter`'s mouse reports count.
 mouse_units: Tty.MouseUnits,
-/// The image whose placement is on screen.
-shown: ?PageCache.Entry = null,
+/// The pages on screen, top to bottom, as the last `drawPages` placed
+/// them. Empty while an overlay hides them.
+shown: [Viewport.placements_max]Shown = undefined,
+shown_len: usize = 0,
+/// Page sizes, so a frame does not ask MuPDF for them again.
+sizes: SizeCache = .{},
+/// A frame was drawn since the neighbours of the pages on screen were last
+/// rendered ahead of time.
+prefetch_due: bool = false,
 mode: Mode = .page,
 /// Made on the first `Tab`, so a document whose outline is never opened
 /// does not load it. Kept after closing, with its expanded entries.
@@ -86,6 +93,12 @@ const Selection = struct {
     /// Where it is now, or ended.
     head: Document.Point,
     dragging: bool,
+};
+
+/// A page on screen: its image and where it is drawn.
+const Shown = struct {
+    image: PageCache.Entry,
+    placement: Viewport.Placement,
 };
 
 /// The file on disk behind the document.
@@ -159,6 +172,9 @@ pub fn run(self: *App) Error!void {
         // can report faster than the frame rate and would otherwise stall
         // the glide until the swipe ends.
         const timeout_ms: ?u32 = if (self.gliding()) try self.frameDue() else null;
+        // Idle: render the pages next to the screen now, so scrolling onto
+        // them later does not stall a frame.
+        if (timeout_ms == null and self.prefetch_due) try self.prefetch();
         switch (try self.tty.wait(timeout_ms)) {
             .quit => return,
             .timeout => {},
@@ -179,7 +195,7 @@ fn frameDue(self: *App) Error!u32 {
     const elapsed_ms = (now -| self.frame_ns) / std.time.ns_per_ms;
     if (elapsed_ms < frame_ms) return @intCast(frame_ms - elapsed_ms);
     self.frame_ns = now;
-    self.viewport.tick();
+    try self.viewport.tick(self.pageSizes());
     try self.draw();
     return frame_ms;
 }
@@ -258,30 +274,36 @@ fn gliding(self: *const App) bool {
     return self.mode == .page and self.viewport.animating();
 }
 
-/// A press starts a selection on the page shown, a drag extends it, and
-/// the release copies its text. Redrawn after the read, by `run`.
+/// A press starts a selection on the page under the pointer, a drag
+/// extends it within that page, and the release copies its text. Redrawn
+/// after the read, by `run`.
 fn selectText(self: *App, event: input.Mouse) Error!void {
     if (self.mode != .page) return;
-    const image = self.shown orelse return;
-    const point = self.pagePoint(event, image.scale);
+    if (self.shown_len == 0) return;
+    const pane = self.panePoint(event);
     switch (event.action) {
         .press => {
             self.parser.reset();
             self.notice = null;
-            self.selection = .{ .page = image.page, .anchor = point, .head = point, .dragging = true };
+            const shown = self.shownAt(pane.y);
+            const point = pagePoint(shown, pane);
+            self.selection = .{ .page = shown.placement.page, .anchor = point, .head = point, .dragging = true };
         },
         .drag, .release => {
             const selection = if (self.selection) |*selection| selection else return;
             if (!selection.dragging) return;
-            if (selection.page != image.page) {
-                // A key turned the page mid-drag.
+            const shown = self.shownPage(selection.page) orelse {
+                // Scrolled off screen mid-drag.
                 self.selection = null;
-            } else {
-                selection.head = point;
-                if (event.action == .release) {
-                    selection.dragging = false;
-                    try self.copySelection();
-                }
+                self.redraw = true;
+                return;
+            };
+            // Past the page's edge the point stays on its edge, so a drag
+            // into the next page selects to the end of this one.
+            selection.head = pagePoint(shown, pane);
+            if (event.action == .release) {
+                selection.dragging = false;
+                try self.copySelection();
             }
         },
         .wheel_up, .wheel_down => unreachable, // `mouse` handles the wheel.
@@ -321,16 +343,38 @@ fn copySelection(self: *App) Error!void {
 
 const text_failed = "cannot read the text on this page";
 
-/// The page position under a mouse report, through the image on screen.
-fn pagePoint(self: *App, event: input.Mouse, scale: f32) Document.Point {
-    assert(scale > 0);
-    const pane: Viewport.Point = switch (self.mouse_units) {
+/// The pane pixel under a mouse report.
+fn panePoint(self: *App, event: input.Mouse) Viewport.Point {
+    return switch (self.mouse_units) {
         // Taken as 1-based like cells. A terminal counting from 0 puts the
         // point one pixel off, which no selection notices.
         .pixels => .{ .x = event.x -| 1, .y = event.y -| 1 },
         .cells => self.viewport.cellCentre(event.x, event.y),
     };
-    const pixel = self.viewport.imagePoint(pane);
+}
+
+/// The page on screen at pane row `y`: the one covering it, the next one
+/// down when `y` is in a gap, or the last one below them all.
+fn shownAt(self: *App, y: u32) *const Shown {
+    assert(self.shown_len > 0);
+    for (self.shown[0..self.shown_len]) |*shown| {
+        if (y < shown.placement.bottom()) return shown;
+    }
+    return &self.shown[self.shown_len - 1];
+}
+
+fn shownPage(self: *App, page: u32) ?*const Shown {
+    for (self.shown[0..self.shown_len]) |*shown| {
+        if (shown.placement.page == page) return shown;
+    }
+    return null;
+}
+
+/// The page position under pane point `pane`, through `shown`'s image.
+fn pagePoint(shown: *const Shown, pane: Viewport.Point) Document.Point {
+    const scale = shown.image.scale;
+    assert(scale > 0);
+    const pixel = shown.placement.imagePoint(pane);
     // The pixel's centre.
     return .{
         .x = (@as(f32, @floatFromInt(pixel.x)) + 0.5) / scale,
@@ -381,7 +425,7 @@ fn openIndex(self: *App) Error!void {
         }
         self.index = .init(items);
     }
-    self.index.?.reveal(self.viewport.page);
+    self.index.?.reveal(self.viewport.current);
     self.openOverlay(.index);
 }
 
@@ -601,11 +645,12 @@ const Position = struct {
 /// Where the top of the screen is, independent of zoom.
 fn screenTop(self: *App) Position {
     const page = self.viewport.page;
-    // The command line opens over a drawn page, so this is its image.
-    const image = self.shown orelse return .{ .page = page, .y = 0 };
-    if (image.page != page) return .{ .page = page, .y = 0 };
-    assert(image.scale > 0);
-    return .{ .page = page, .y = @as(f32, @floatFromInt(self.viewport.y)) / image.scale };
+    // The command line opens over drawn pages, so the top one is there,
+    // unless the top of the pane is in the gap below it.
+    const shown = self.shownPage(page) orelse return .{ .page = page, .y = 0 };
+    const scale = shown.image.scale;
+    assert(scale > 0);
+    return .{ .page = page, .y = @as(f32, @floatFromInt(self.viewport.y)) / scale };
 }
 
 fn deleteBookmark(self: *App, name: []const u8) void {
@@ -656,7 +701,7 @@ fn openList(self: *App) void {
     }
     var selected: usize = 0;
     for (items, 0..) |*bookmark, index| {
-        if (bookmark.page > self.viewport.page) break;
+        if (bookmark.page > self.viewport.current) break;
         selected = index;
     }
     self.list = .init(selected, items.len);
@@ -701,7 +746,7 @@ fn clearRows(self: *App) Error!void {
 fn draw(self: *App) Error!void {
     self.redraw = false;
     switch (self.mode) {
-        .page => try self.drawPage(),
+        .page => try self.drawPages(),
         .index => try self.drawIndex(),
         .bookmarks => try self.drawList(),
     }
@@ -709,26 +754,55 @@ fn draw(self: *App) Error!void {
     try self.out.flush();
 }
 
-fn drawPage(self: *App) Error!void {
-    const image = try self.pageImage();
-    const crop = self.viewport.fit(.{ .width = image.width, .height = image.height });
-    if (self.shown) |shown| {
-        if (shown.id != image.id) try kitty.unplace(self.out, shown.id);
+/// Places every page on screen, then removes the placements of pages no
+/// longer on it. Placing first means a page staying on screen moves in
+/// one step, without flicker.
+fn drawPages(self: *App) Error!void {
+    self.cache.beginFrame();
+    // Lowers the zoom if the top page's image would be too large.
+    _ = self.viewport.scale(try self.pageSize(self.viewport.page));
+    var placements: [Viewport.placements_max]Viewport.Placement = undefined;
+    const laid = try self.viewport.layout(self.pageSizes(), &placements);
+    var next: [Viewport.placements_max]Shown = undefined;
+    const cell = self.viewport.cell;
+    for (laid, next[0..laid.len]) |placement, *shown| {
+        const image = try self.pageImage(placement.page);
+        shown.* = .{ .image = image, .placement = placement };
+        // `imageSize` predicts MuPDF's rounding; cut to the real image
+        // anyway, so a difference can never ask for pixels it lacks.
+        var rect = placement.rect;
+        rect.width = @min(rect.width, image.width -| rect.x);
+        rect.height = @min(rect.height, image.height -| rect.y);
+        if (rect.width == 0 or rect.height == 0) continue;
+        try self.out.print("\x1b[{d};{d}H", .{ placement.pane_y / cell.height + 1, placement.pane_x / cell.width + 1 });
+        // Placement 1 again, so the terminal moves the image's earlier
+        // placement instead of adding one.
+        try kitty.place(self.out, image.id, 1, rect, .{ .x = 0, .y = placement.pane_y % cell.height, .z = 0 });
     }
-    try self.out.print("\x1b[1;{d}H", .{crop.column});
-    try kitty.place(self.out, image.id, crop.rect);
-    self.shown = image;
-    try self.drawHighlight(image);
+    for (self.shown[0..self.shown_len]) |old| {
+        if (!showsImage(next[0..laid.len], old.image.id)) try kitty.unplace(self.out, old.image.id);
+    }
+    @memcpy(self.shown[0..laid.len], next[0..laid.len]);
+    self.shown_len = laid.len;
+    self.prefetch_due = true;
+    try self.drawHighlight();
 }
 
-/// Covers the selected text on the page shown, replacing any earlier
-/// highlight. `fit` must have run for `image`.
-fn drawHighlight(self: *App, image: PageCache.Entry) Error!void {
+fn showsImage(shown: []const Shown, id: kitty.ImageId) bool {
+    for (shown) |entry| {
+        if (entry.image.id == id) return true;
+    }
+    return false;
+}
+
+/// Covers the selected text, if its page is on screen, replacing any
+/// earlier highlight.
+fn drawHighlight(self: *App) Error!void {
     try self.clearHighlight();
     const selection = self.selection orelse return;
-    if (selection.page != image.page) return;
+    const shown = self.shownPage(selection.page) orelse return;
     var rects: [highlight_rects_max]Document.Rect = undefined;
-    const found = self.doc.highlight(image.page, selection.anchor, selection.head, &rects) catch |err| switch (err) {
+    const found = self.doc.highlight(selection.page, selection.anchor, selection.head, &rects) catch |err| switch (err) {
         error.TextFailed => {
             self.selection = null;
             self.notice = .{ .text = text_failed };
@@ -742,7 +816,7 @@ fn drawHighlight(self: *App, image: PageCache.Entry) Error!void {
     }
     var placement: u32 = 1;
     for (found) |rect| {
-        const pane = self.viewport.paneRect(imageRect(rect, image)) orelse continue;
+        const pane = shown.placement.paneRect(imageRect(rect, shown.image)) orelse continue;
         placement = try highlight.place(self.out, pane, self.viewport.cell.width, self.viewport.cell.height, placement);
     }
     self.highlight_shown = placement > 1;
@@ -774,14 +848,12 @@ fn toPixel(value: f32, limit: u32) u32 {
     return @intFromFloat(value);
 }
 
-/// The page image is hidden but stays in the terminal for when the overlay
-/// closes.
+/// The page images are hidden but stay in the terminal for when the
+/// overlay closes.
 fn hidePage(self: *App) Error!void {
     try self.clearHighlight();
-    if (self.shown) |shown| {
-        try kitty.unplace(self.out, shown.id);
-        self.shown = null;
-    }
+    for (self.shown[0..self.shown_len]) |shown| try kitty.unplace(self.out, shown.image.id);
+    self.shown_len = 0;
 }
 
 /// One entry per row above the status line.
@@ -991,25 +1063,142 @@ comptime {
     for (wide_ranges[0 .. wide_ranges.len - 1], wide_ranges[1..]) |range, next| assert(range[1] < next[0]);
 }
 
-/// The current page's image at the current zoom, rendered and transmitted
-/// first if the terminal does not have it.
-fn pageImage(self: *App) Error!PageCache.Entry {
-    const page = self.viewport.page;
-    const scale = self.viewport.scale(try self.doc.pageSize(page));
+/// `page`'s image at the current zoom, rendered and transmitted first if
+/// the terminal does not have it.
+fn pageImage(self: *App, page: u32) Error!PageCache.Entry {
+    const scale = try self.pageScale(page, self.viewport.zoom);
     if (self.cache.get(page, scale)) |entry| return entry;
 
     var pixmap = try self.doc.render(page, scale);
     defer pixmap.deinit(self.doc);
     const entry, const evicted = self.cache.insert(page, scale, pixmap.width, pixmap.height);
-    if (evicted) |id| {
-        try kitty.delete(self.out, id);
-        if (self.shown) |shown| {
-            if (shown.id == id) self.shown = null;
-        }
-    }
+    // An evicted image that was on screen is either placed again this
+    // frame or unplaced after it; unplacing a deleted image is harmless.
+    for (evicted.slice()) |id| try kitty.delete(self.out, id);
     const image: kitty.Image = .{ .pixels = pixmap.pixels, .width = pixmap.width, .height = pixmap.height };
     try kitty.transmit(self.out, self.medium, entry.id, image, .quiet);
     return entry;
+}
+
+/// Renders and sends the page below the screen and the page above it, so
+/// scrolling onto them later does not stall a frame. Skips a page the cache
+/// cannot hold without pushing a page on screen out.
+fn prefetch(self: *App) Error!void {
+    self.prefetch_due = false;
+    if (self.mode != .page or self.shown_len == 0) return;
+    const first = self.shown[0].placement.page;
+    const last = self.shown[self.shown_len - 1].placement.page;
+    if (last + 1 < self.viewport.page_count) try self.prefetchPage(last + 1);
+    if (first > 0) try self.prefetchPage(first - 1);
+    try self.out.flush();
+}
+
+fn prefetchPage(self: *App, page: u32) Error!void {
+    // A damaged page is reported when it scrolls into view, not ahead of
+    // time.
+    const scale = self.pageScale(page, self.viewport.zoom) catch |err| switch (err) {
+        error.PageFailed => return,
+        else => return err,
+    };
+    if (self.cache.contains(page, scale)) return;
+    const size = self.imageSize(page, scale) catch |err| switch (err) {
+        error.PageFailed => return,
+        else => return err,
+    };
+    if (!self.cache.canHold(@as(u64, size.width) * size.height * 3)) return;
+    _ = self.pageImage(page) catch |err| switch (err) {
+        error.PageFailed, error.RenderFailed => return,
+        else => return err,
+    };
+}
+
+/// Page image sizes for `Viewport.layout` and `Viewport.tick`, at the zoom
+/// the viewport has now.
+const PageSizes = struct {
+    app: *App,
+    zoom: f32,
+
+    pub fn size(self: PageSizes, page: u32) Error!Viewport.Size {
+        const scale = try self.app.pageScale(page, self.zoom);
+        return self.app.imageSize(page, scale);
+    }
+};
+
+fn pageSizes(self: *App) PageSizes {
+    return .{ .app = self, .zoom = self.viewport.zoom };
+}
+
+fn pageScale(self: *App, page: u32, zoom: f32) Error!f32 {
+    return Viewport.scaleOf(zoom, self.viewport.area.width, try self.pageSize(page));
+}
+
+fn pageSize(self: *App, page: u32) Error!Document.PageSize {
+    if (self.sizes.find(page)) |entry| return entry.points;
+    const points = try self.doc.pageSize(page);
+    _ = self.sizes.add(page, points);
+    return points;
+}
+
+/// The size of `page`'s image at `scale`, without rendering it.
+fn imageSize(self: *App, page: u32, scale: f32) Error!Viewport.Size {
+    const entry = self.sizes.find(page) orelse self.sizes.add(page, try self.doc.pageSize(page));
+    if (entry.scale != scale) {
+        const pixels = try self.doc.imageSize(page, scale);
+        entry.scale = scale;
+        entry.pixels = .{ .width = pixels.width, .height = pixels.height };
+    }
+    return entry.pixels;
+}
+
+/// Sizes of the pages around the screen. A frame asks for each several
+/// times, and each answer from MuPDF loads the page.
+const SizeCache = struct {
+    const capacity = 16;
+
+    const Entry = struct {
+        page: u32,
+        points: Document.PageSize,
+        /// The scale `pixels` is for; 0 before it is known.
+        scale: f32 = 0,
+        pixels: Viewport.Size = undefined,
+    };
+
+    entries: [capacity]Entry = undefined,
+    len: usize = 0,
+    /// The slot the next new page takes once the cache is full: the oldest.
+    next: usize = 0,
+
+    fn find(self: *SizeCache, page: u32) ?*Entry {
+        for (self.entries[0..self.len]) |*entry| {
+            if (entry.page == page) return entry;
+        }
+        return null;
+    }
+
+    fn add(self: *SizeCache, page: u32, points: Document.PageSize) *Entry {
+        assert(self.find(page) == null);
+        const index = if (self.len < capacity) self.len else self.next;
+        if (self.len < capacity) self.len += 1;
+        self.next = (index + 1) % capacity;
+        self.entries[index] = .{ .page = page, .points = points };
+        return &self.entries[index];
+    }
+};
+
+test SizeCache {
+    var cache: SizeCache = .{};
+    try std.testing.expectEqual(null, cache.find(3));
+    const entry = cache.add(3, .{ .width = 10, .height = 20 });
+    try std.testing.expectEqual(entry, cache.find(3).?);
+    try std.testing.expectEqual(0, entry.scale);
+    // Full, the oldest goes first, round robin.
+    for (0..SizeCache.capacity) |page| _ = cache.add(@intCast(100 + page), .{ .width = 1, .height = 1 });
+    try std.testing.expectEqual(null, cache.find(3));
+    try std.testing.expectEqual(SizeCache.capacity, cache.len);
+    try std.testing.expect(cache.find(100 + SizeCache.capacity - 1) != null);
+    _ = cache.add(7, .{ .width = 1, .height = 1 });
+    try std.testing.expectEqual(null, cache.find(100));
+    try std.testing.expect(cache.find(101) != null);
 }
 
 fn drawStatus(self: *App) Error!void {
@@ -1040,7 +1229,7 @@ fn drawStatus(self: *App) Error!void {
     } else switch (self.mode) {
         .page => status.print(" {s}  {d} / {d}  {d:.0}%", .{
             self.title,
-            self.viewport.page + 1,
+            self.viewport.current + 1,
             self.viewport.page_count,
             self.viewport.zoom * 100,
         }) catch {},

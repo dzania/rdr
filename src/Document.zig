@@ -104,6 +104,25 @@ pub fn outline(self: Document) OutlineError![]OutlineItem {
     return result;
 }
 
+/// Image size in pixels.
+pub const ImageSize = struct {
+    width: u32,
+    height: u32,
+};
+
+/// The size of the image `render` makes for `page` at `scale`, without
+/// rendering it.
+pub fn imageSize(self: Document, page: u32, scale: f32) Error!ImageSize {
+    assert(page < self.page_count);
+    assert(scale > 0);
+    var width: c_int = 0;
+    var height: c_int = 0;
+    try check(shim.doc_image_size(self.handle, @intCast(page), scale, &width, &height));
+    assert(width > 0);
+    assert(height > 0);
+    return .{ .width = @intCast(width), .height = @intCast(height) };
+}
+
 /// Renders `page` at `scale` pixels per point. Release with `Pixmap.deinit`.
 pub fn render(self: Document, page: u32, scale: f32) Error!Pixmap {
     assert(page < self.page_count);
@@ -170,6 +189,6 @@ fn check(status: c_int) Error!void {
         shim.DOC_E_NOMEM => error.OutOfMemory,
         shim.DOC_E_PAGE => error.PageFailed,
         shim.DOC_E_RENDER => error.RenderFailed,
-        else => unreachable, // doc_page_size and doc_render return no other status.
+        else => unreachable, // doc_page_size, doc_image_size, and doc_render return no other status.
     };
 }
