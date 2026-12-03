@@ -43,7 +43,7 @@ pub const Size = struct {
     cell_height: u16,
 };
 
-pub const Event = enum { input, resize, quit };
+pub const Event = enum { input, resize, quit, timeout };
 
 pub fn open(io: std.Io) Error!Tty {
     const name = for ([_]posix.fd_t{ 0, 1, 2 }) |fd| {
@@ -141,16 +141,22 @@ pub fn size(self: Tty) Error!Size {
     return .{ .rows = winsize.row, .cols = winsize.col, .cell_width = cell_width, .cell_height = cell_height };
 }
 
-/// Blocks until a key arrives or a watched signal is delivered. Quit beats
-/// resize, and both beat pending input.
-pub fn wait(self: Tty) Error!Event {
+/// Blocks until a key arrives, a watched signal is delivered, or
+/// `timeout_ms` passes, if given. Quit beats resize, and both beat pending
+/// input.
+pub fn wait(self: Tty, timeout_ms: ?u32) Error!Event {
+    var timeout: c.timespec = undefined;
+    if (timeout_ms) |ms| timeout = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(@as(u64, ms % 1000) * std.time.ns_per_ms) };
     while (true) {
         var events: [8]c.Kevent = undefined;
-        const count = c.kevent(self.kq, &events, 0, &events, events.len, null);
+        const count = c.kevent(self.kq, &events, 0, &events, events.len, if (timeout_ms != null) &timeout else null);
         if (count < 0) {
+            // A signal cut the wait short. Waiting the whole timeout again
+            // only delays one frame.
             if (posix.errno(count) == .INTR) continue;
             return error.SignalSetupFailed;
         }
+        if (count == 0) return .timeout;
         var result: Event = .input;
         for (events[0..@intCast(count)]) |event| {
             if (event.filter != c.EVFILT.SIGNAL) continue;

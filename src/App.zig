@@ -63,6 +63,8 @@ highlight_sent: bool = false,
 highlight_shown: bool = false,
 /// The selection changed since the last `draw`.
 redraw: bool = false,
+/// When the last glide frame ran, from `monotonicNs`.
+frame_ns: u64 = 0,
 decoder: input.Decoder = .{},
 parser: input.Parser = .{},
 
@@ -106,6 +108,10 @@ const Library = struct {
 
 const notice_len_max = 192;
 
+/// Time between frames of a scroll glide, about 120 per second. Frames
+/// only re-place the image on screen, so they send no pixels.
+const frame_ms = 8;
+
 /// Highlight rectangles per frame. One per selected line, so a full pane of
 /// small print fits.
 const highlight_rects_max = 512;
@@ -148,34 +154,66 @@ pub fn deinit(self: *App) void {
 
 pub fn run(self: *App) Error!void {
     try self.draw();
+    while (true) {
+        // Ticks run on a deadline, not only on a quiet timeout: a trackpad
+        // can report faster than the frame rate and would otherwise stall
+        // the glide until the swipe ends.
+        const timeout_ms: ?u32 = if (self.gliding()) try self.frameDue() else null;
+        switch (try self.tty.wait(timeout_ms)) {
+            .quit => return,
+            .timeout => {},
+            .resize => {
+                try self.resize();
+                try self.draw();
+            },
+            .input => if (try self.readInput() == .quit) return,
+        }
+    }
+}
+
+/// Runs a glide frame if one is due. Returns the milliseconds until the
+/// next one.
+fn frameDue(self: *App) Error!u32 {
+    assert(self.gliding());
+    const now = monotonicNs();
+    const elapsed_ms = (now -| self.frame_ns) / std.time.ns_per_ms;
+    if (elapsed_ms < frame_ms) return @intCast(frame_ms - elapsed_ms);
+    self.frame_ns = now;
+    self.viewport.tick();
+    try self.draw();
+    return frame_ms;
+}
+
+fn monotonicNs() u64 {
+    var now: std.c.timespec = undefined;
+    const result = std.c.clock_gettime(.MONOTONIC, &now);
+    assert(result == 0); // Fails only for an invalid clock id.
+    return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
+}
+
+/// Handles one read of terminal input. `.quit` also when the terminal
+/// hung up.
+fn readInput(self: *App) Error!Next {
     var buffer: [64]u8 = undefined;
-    while (true) switch (try self.tty.wait()) {
-        .quit => return,
-        .resize => {
-            try self.resize();
-            try self.draw();
-        },
-        .input => {
-            const bytes = try self.tty.read(&buffer);
-            if (bytes.len == 0) return; // The terminal hung up.
-            for (bytes) |byte| {
-                const keys = self.decoder.feed(byte);
-                if (keys.escape) try self.escapeKey();
-                if (keys.mouse) |event| try self.mouse(event);
-                const key = keys.byte orelse continue;
-                const next = if (self.command_line != null) try self.lineKey(key) else switch (self.mode) {
-                    .page => try self.pageKey(key),
-                    .index => try self.indexKey(key),
-                    .bookmarks => try self.listKey(key),
-                };
-                if (next == .quit) return;
-            }
-            if (self.decoder.flush()) try self.escapeKey();
-            // A drag reports every pixel moved, so the highlight is
-            // redrawn once per read rather than once per report.
-            if (self.redraw) try self.draw();
-        },
-    };
+    const bytes = try self.tty.read(&buffer);
+    if (bytes.len == 0) return .quit; // The terminal hung up.
+    for (bytes) |byte| {
+        const keys = self.decoder.feed(byte);
+        if (keys.escape) try self.escapeKey();
+        if (keys.mouse) |event| try self.mouse(event);
+        const key = keys.byte orelse continue;
+        const next = if (self.command_line != null) try self.lineKey(key) else switch (self.mode) {
+            .page => try self.pageKey(key),
+            .index => try self.indexKey(key),
+            .bookmarks => try self.listKey(key),
+        };
+        if (next == .quit) return .quit;
+    }
+    if (self.decoder.flush()) try self.escapeKey();
+    // A drag reports every pixel moved, so the highlight is redrawn once
+    // per read rather than once per report.
+    if (self.redraw) try self.draw();
+    return .run;
 }
 
 /// Escape closes the command line, the index, or the bookmark list, or
@@ -197,21 +235,27 @@ fn escapeKey(self: *App) Error!void {
 
 fn mouse(self: *App, event: input.Mouse) Error!void {
     switch (event.action) {
-        .wheel_up, .wheel_down => try self.wheel(event.action == .wheel_up),
+        .wheel_up, .wheel_down => self.wheel(event.action == .wheel_up),
         .press, .drag, .release => try self.selectText(event),
     }
 }
 
-/// Scrolls like `k` and `j`, or moves the index selection.
-fn wheel(self: *App, up: bool) Error!void {
+/// Scrolls the page in small steps, or moves the index or list selection.
+/// Drawn after the read, by `run`: a trackpad sends many reports at once.
+fn wheel(self: *App, up: bool) void {
     self.parser.reset();
     self.notice = null;
     switch (self.mode) {
-        .page => self.viewport.apply(if (up) .scroll_up else .scroll_down),
+        .page => self.viewport.wheel(up),
         .index => self.index.?.apply(if (up) .up else .down),
         .bookmarks => self.list.apply(if (up) .up else .down, self.library.?.bookmarks.len),
     }
-    try self.draw();
+    self.redraw = true;
+}
+
+/// A scroll glide is under way on the page shown.
+fn gliding(self: *const App) bool {
+    return self.mode == .page and self.viewport.animating();
 }
 
 /// A press starts a selection on the page shown, a drag extends it, and
@@ -346,6 +390,8 @@ fn openOverlay(self: *App, mode: Mode) void {
     assert(mode != .page);
     self.mode = mode;
     self.parser.reset();
+    // A glide would resume when the overlay closes, from a stale start.
+    self.viewport.stop();
     // Overlays ignore the mouse, so an unfinished drag would never see its
     // release.
     if (self.selection) |selection| {
