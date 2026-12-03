@@ -18,6 +18,7 @@ pub const Command = enum {
     zoom_out,
     fit_width,
     open_index,
+    open_command_line,
 };
 
 /// Commands while the table of contents is shown, as in zathura's index mode.
@@ -37,7 +38,49 @@ pub const IndexCommand = enum {
     last,
 };
 
+/// Commands while the bookmark list is shown.
+pub const ListCommand = enum {
+    quit,
+    /// Jumps to the selected bookmark and closes the list.
+    select,
+    down,
+    up,
+    first,
+    last,
+};
+
+/// What a key does on the command line.
+pub const LineKey = union(enum) {
+    insert: u8,
+    delete_char,
+    delete_word,
+    clear,
+    complete,
+    run,
+    cancel,
+    ignore,
+};
+
+/// Keys on the command line, as in zathura's input bar and readline.
+pub fn lineKey(byte: u8) LineKey {
+    return switch (byte) {
+        enter, '\n' => .run,
+        tab => .complete,
+        backspace, ctrl_h => .delete_char,
+        ctrl_w => .delete_word,
+        ctrl_u => .clear,
+        // Cancels, as in vim, instead of quitting.
+        ctrl_c => .cancel,
+        0x00...0x02, 0x04...0x07, 0x0b, 0x0c, 0x0e...0x14, 0x16, 0x18...0x1f => .ignore,
+        else => .{ .insert = byte },
+    };
+}
+
 const ctrl_c = 0x03;
+const ctrl_h = 0x08;
+const ctrl_u = 0x15;
+const ctrl_w = 0x17;
+const backspace = 0x7f;
 const tab = 0x09;
 const enter = 0x0d; // Raw mode leaves ICRNL off, so Enter sends CR.
 const bel = 0x07;
@@ -254,6 +297,7 @@ pub const Parser = struct {
             '-' => .zoom_out,
             '=' => .fit_width,
             tab => .open_index,
+            ':' => .open_command_line,
             'g' => {
                 self.pending_g = true;
                 return null;
@@ -274,6 +318,22 @@ pub const Parser = struct {
             'l' => .expand,
             'H' => .collapse_all,
             'L' => .expand_all,
+            'G' => .last,
+            'g' => {
+                self.pending_g = true;
+                return null;
+            },
+            else => null,
+        };
+    }
+
+    pub fn feedList(self: *Parser, byte: u8) ?ListCommand {
+        if (self.completesGg(byte)) return .first;
+        return switch (byte) {
+            'q', ctrl_c => .quit,
+            ' ', enter => .select,
+            'j' => .down,
+            'k' => .up,
             'G' => .last,
             'g' => {
                 self.pending_g = true;
@@ -344,6 +404,37 @@ test "reset drops a pending g" {
     parser.reset();
     try testing.expectEqual(null, parser.feed('g'));
     try testing.expectEqual(Command.first_page, parser.feed('g'));
+}
+
+test "colon opens the command line" {
+    var parser: Parser = .{};
+    try testing.expectEqual(Command.open_command_line, parser.feed(':'));
+}
+
+test "list keys" {
+    var parser: Parser = .{};
+    try testing.expectEqual(ListCommand.select, parser.feedList(enter));
+    try testing.expectEqual(ListCommand.down, parser.feedList('j'));
+    try testing.expectEqual(ListCommand.quit, parser.feedList('q'));
+    try testing.expectEqual(null, parser.feedList('g'));
+    try testing.expectEqual(ListCommand.first, parser.feedList('g'));
+    try testing.expectEqual(ListCommand.last, parser.feedList('G'));
+    try testing.expectEqual(null, parser.feedList('h'));
+}
+
+test lineKey {
+    try testing.expectEqual(LineKey{ .insert = 'a' }, lineKey('a'));
+    try testing.expectEqual(LineKey{ .insert = ' ' }, lineKey(' '));
+    try testing.expectEqual(LineKey{ .insert = 0xc3 }, lineKey(0xc3));
+    try testing.expectEqual(LineKey.run, lineKey(enter));
+    try testing.expectEqual(LineKey.complete, lineKey(tab));
+    try testing.expectEqual(LineKey.delete_char, lineKey(backspace));
+    try testing.expectEqual(LineKey.delete_char, lineKey(ctrl_h));
+    try testing.expectEqual(LineKey.delete_word, lineKey(ctrl_w));
+    try testing.expectEqual(LineKey.clear, lineKey(ctrl_u));
+    try testing.expectEqual(LineKey.cancel, lineKey(ctrl_c));
+    // No control byte reaches the line.
+    for (0..0x20) |byte| try testing.expect(lineKey(@intCast(byte)) != .insert);
 }
 
 /// Feeds `reads` one read at a time and writes what comes out: key bytes

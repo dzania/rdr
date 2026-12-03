@@ -36,6 +36,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 1;
     }
 
+    // Opened before MuPDF opens the path, so both are most likely the same
+    // file even if it is replaced right now.
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const source = openSource(path, &path_buffer);
+    defer if (source) |file| closeSource(file);
+
     var message: [256]u8 = undefined;
     const doc = Document.open(path, &message) catch {
         log.err("{s}: {s}", .{ path, std.mem.sliceTo(&message, 0) });
@@ -48,14 +54,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 1;
     } else 0;
 
-    view(doc, std.fs.path.basename(path), first_page) catch |err| {
+    view(doc, std.fs.path.basename(path), source, first_page) catch |err| {
         log.err("{s}", .{describe(err)});
         return 1;
     };
     return 0;
 }
 
-fn view(doc: Document, title: []const u8, first_page: u32) App.Error!void {
+fn view(doc: Document, title: []const u8, source: ?App.Source, first_page: u32) App.Error!void {
     // Single-threaded and without an allocator: rdr needs no heap of its own.
     var threaded: std.Io.Threaded = .init_single_threaded;
     var tty: Tty = try .open(threaded.io());
@@ -67,10 +73,28 @@ fn view(doc: Document, title: []const u8, first_page: u32) App.Error!void {
 
     var buffer: [4096]u8 = undefined;
     var writer = tty.writer(&buffer);
-    var app: App = try .init(tty, &writer.interface, doc, title, first_page);
+    var app: App = try .init(tty, &writer.interface, doc, title, source, first_page);
     defer app.deinit();
     try app.run();
 }
+
+/// Opens `path` a second time for bookmarks, which fingerprint its bytes
+/// and record where it is. Null if that fails: the viewer still runs, and
+/// bookmark commands say they are unavailable.
+fn openSource(path: [:0]const u8, buffer: *[std.Io.Dir.max_path_bytes]u8) ?App.Source {
+    const absolute = realpath(path, buffer) orelse return null;
+    const fd = std.c.open(absolute, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    return .{ .fd = fd, .path = std.mem.span(absolute) };
+}
+
+fn closeSource(source: App.Source) void {
+    // Read-only, so closing cannot lose data.
+    _ = std.c.close(source.fd);
+}
+
+// std.c does not export realpath.
+extern "c" fn realpath(noalias path: [*:0]const u8, noalias resolved: [*]u8) ?[*:0]u8;
 
 /// Turns a 1-based page argument into a page index.
 fn parsePage(text: []const u8, page_count: u32) ?u32 {
@@ -114,4 +138,11 @@ test {
     _ = @import("clipboard.zig");
     _ = @import("highlight.zig");
     _ = @import("input.zig");
+    _ = @import("sqlite.zig");
+    _ = @import("Bookmarks.zig");
+    _ = @import("fingerprint.zig");
+    _ = @import("Store.zig");
+    _ = @import("CommandLine.zig");
+    _ = @import("command.zig");
+    _ = @import("ListView.zig");
 }
