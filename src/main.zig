@@ -7,6 +7,7 @@ const std = @import("std");
 const App = @import("App.zig");
 const Document = @import("Document.zig");
 const Tty = @import("Tty.zig");
+const program_resume = @import("program_resume.zig");
 
 const log = std.log;
 
@@ -25,7 +26,10 @@ pub const panic = std.debug.FullPanic(struct {
 // `exit` skips defers and a skipped `tty.restore` leaves the shell in raw mode.
 pub fn main(init: std.process.Init.Minimal) u8 {
     var args = init.args.iterate();
-    _ = args.skip();
+    const program = args.next() orelse {
+        log.err(usage, .{});
+        return 1;
+    };
     const path = args.next() orelse {
         log.err(usage, .{});
         return 1;
@@ -39,7 +43,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // Opened before MuPDF opens the path, so both are most likely the same
     // file even if it is replaced right now.
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const source = openSource(path, &path_buffer);
+    const absolute_path = realpath(path, &path_buffer);
+    const source = if (absolute_path) |absolute| openSource(absolute) else null;
     defer if (source) |file| closeSource(file);
 
     var message: [256]u8 = undefined;
@@ -54,14 +59,26 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 1;
     } else 0;
 
-    view(doc, std.fs.path.basename(path), source, first_page) catch |err| {
+    var program_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const resume_session = if (absolute_path) |absolute|
+        resumeSession(program, std.mem.span(absolute), &program_buffer)
+    else
+        null;
+
+    view(doc, std.fs.path.basename(path), source, first_page, resume_session) catch |err| {
         log.err("{s}", .{describe(err)});
         return 1;
     };
     return 0;
 }
 
-fn view(doc: Document, title: []const u8, source: ?App.Source, first_page: u32) App.Error!void {
+fn view(
+    doc: Document,
+    title: []const u8,
+    source: ?App.Source,
+    first_page: u32,
+    resume_session: ?program_resume.Session,
+) App.Error!void {
     // Single-threaded and without an allocator: rdr needs no heap of its own.
     var threaded: std.Io.Threaded = .init_single_threaded;
     var tty: Tty = try .open(threaded.io());
@@ -73,16 +90,33 @@ fn view(doc: Document, title: []const u8, source: ?App.Source, first_page: u32) 
 
     var buffer: [4096]u8 = undefined;
     var writer = tty.writer(&buffer);
-    var app: App = try .init(tty, &writer.interface, doc, title, source, first_page);
+    var app: App = try .init(tty, &writer.interface, doc, title, source, first_page, resume_session);
     defer app.deinit();
     try app.run();
 }
 
-/// Opens `path` a second time for bookmarks, which fingerprint its bytes
-/// and record where it is. Null if that fails: the viewer still runs, and
-/// bookmark commands say they are unavailable.
-fn openSource(path: [:0]const u8, buffer: *[std.Io.Dir.max_path_bytes]u8) ?App.Source {
-    const absolute = realpath(path, buffer) orelse return null;
+/// How the terminal can start rdr on this document again. Null on a
+/// terminal without the Program Resume Protocol, or if the command cannot
+/// be reported: the viewer runs the same either way.
+fn resumeSession(
+    program: [:0]const u8,
+    absolute_path: []const u8,
+    buffer: *[std.Io.Dir.max_path_bytes]u8,
+) ?program_resume.Session {
+    const token = program_resume.Token.fromEnvironment() orelse return null;
+    // A bare name was found on PATH and will be again. Anything else is
+    // relative to this directory, which the terminal may not resume in.
+    const resolved = if (std.mem.indexOfScalar(u8, program, '/') == null)
+        program
+    else
+        std.mem.span(realpath(program, buffer) orelse return null);
+    return .init(token, resolved, absolute_path);
+}
+
+/// Opens the document a second time for bookmarks, which fingerprint its
+/// bytes and record where it is. Null if that fails: the viewer still runs,
+/// and bookmark commands say they are unavailable.
+fn openSource(absolute: [*:0]const u8) ?App.Source {
     const fd = std.c.open(absolute, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return null;
     return .{ .fd = fd, .path = std.mem.span(absolute) };
@@ -145,4 +179,5 @@ test {
     _ = @import("CommandLine.zig");
     _ = @import("command.zig");
     _ = @import("ListView.zig");
+    _ = @import("program_resume.zig");
 }
