@@ -19,6 +19,7 @@ const fingerprint = @import("fingerprint.zig");
 const highlight = @import("highlight.zig");
 const input = @import("input.zig");
 const kitty = @import("kitty.zig");
+const program_resume = @import("program_resume.zig");
 const assert = std.debug.assert;
 
 tty: Tty,
@@ -74,9 +75,21 @@ redraw: bool = false,
 frame_ns: u64 = 0,
 decoder: input.Decoder = .{},
 parser: input.Parser = .{},
+/// Tells the terminal how to reopen the document at the top page. Null on
+/// a terminal without the Program Resume Protocol.
+resume_session: ?program_resume.Session,
 
 const Mode = enum { page, index, bookmarks };
 const Next = enum { run, quit };
+
+/// Why the viewer stopped.
+const Exit = enum {
+    /// The user quit, so the document should not come back.
+    user,
+    /// A signal arrived or the terminal hung up. The terminal may be
+    /// restarting, so it keeps the command to resume with.
+    interrupted,
+};
 
 const Notice = union(enum) {
     text: []const u8,
@@ -132,7 +145,15 @@ const highlight_rects_max = 512;
 pub const Error = Document.Error || kitty.Error;
 
 /// Probes the terminal, so the tty must already be in the alternate screen.
-pub fn init(tty: Tty, out: *std.Io.Writer, doc: Document, title: []const u8, source: ?Source, first_page: u32) Error!App {
+pub fn init(
+    tty: Tty,
+    out: *std.Io.Writer,
+    doc: Document,
+    title: []const u8,
+    source: ?Source,
+    first_page: u32,
+    resume_session: ?program_resume.Session,
+) Error!App {
     const size = try tty.size();
     const medium: kitty.Medium = try .probe(tty, out);
     const mouse_units = try tty.probeMouseUnits();
@@ -146,6 +167,7 @@ pub fn init(tty: Tty, out: *std.Io.Writer, doc: Document, title: []const u8, sou
         .mouse_units = mouse_units,
         .size = size,
         .viewport = .init(first_page, doc.page_count, size),
+        .resume_session = resume_session,
     };
 }
 
@@ -166,6 +188,13 @@ pub fn deinit(self: *App) void {
 }
 
 pub fn run(self: *App) Error!void {
+    switch (try self.loop()) {
+        .user => if (self.resume_session) |*session| try session.end(self.out),
+        .interrupted => {},
+    }
+}
+
+fn loop(self: *App) Error!Exit {
     try self.draw();
     while (true) {
         // Ticks run on a deadline, not only on a quiet timeout: a trackpad
@@ -175,14 +204,18 @@ pub fn run(self: *App) Error!void {
         // Idle: render the pages next to the screen now, so scrolling onto
         // them later does not stall a frame.
         if (timeout_ms == null and self.prefetch_due) try self.prefetch();
+        // Once per settled scroll, not once per glide frame.
+        if (timeout_ms == null) {
+            if (self.resume_session) |*session| try session.update(self.out, self.viewport.page);
+        }
         switch (try self.tty.wait(timeout_ms)) {
-            .quit => return,
+            .quit => return .interrupted,
             .timeout => {},
             .resize => {
                 try self.resize();
                 try self.draw();
             },
-            .input => if (try self.readInput() == .quit) return,
+            .input => if (try self.readInput()) |exit| return exit,
         }
     }
 }
@@ -207,12 +240,11 @@ fn monotonicNs() u64 {
     return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
 }
 
-/// Handles one read of terminal input. `.quit` also when the terminal
-/// hung up.
-fn readInput(self: *App) Error!Next {
+/// Handles one read of terminal input. Null unless the viewer should stop.
+fn readInput(self: *App) Error!?Exit {
     var buffer: [64]u8 = undefined;
     const bytes = try self.tty.read(&buffer);
-    if (bytes.len == 0) return .quit; // The terminal hung up.
+    if (bytes.len == 0) return .interrupted; // The terminal hung up.
     for (bytes) |byte| {
         const keys = self.decoder.feed(byte);
         if (keys.escape) try self.escapeKey();
@@ -223,13 +255,13 @@ fn readInput(self: *App) Error!Next {
             .index => try self.indexKey(key),
             .bookmarks => try self.listKey(key),
         };
-        if (next == .quit) return .quit;
+        if (next == .quit) return .user;
     }
     if (self.decoder.flush()) try self.escapeKey();
     // A drag reports every pixel moved, so the highlight is redrawn once
     // per read rather than once per report.
     if (self.redraw) try self.draw();
-    return .run;
+    return null;
 }
 
 /// Escape closes the command line, the index, or the bookmark list, or

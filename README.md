@@ -98,6 +98,8 @@ rdr <file> [page]
 | `Esc` | Clear the selection |
 | `q` / `Ctrl-c` | Quit |
 
+Pages are stacked as in zathura's continuous mode, so scrolling runs from one page into the next, and `j`, `k`, `d`, `u`, and the wheel glide instead of jumping. The page number in the status line is the page in the middle of the screen, and `J` and `K` move from it.
+
 The mouse wheel scrolls. Drag to select text; when you release, rdr copies it to the clipboard through OSC 52, which kitty allows by default and which also works over SSH.
 
 ### Index
@@ -152,6 +154,14 @@ rdr identifies a document by a BLAKE3 hash of its bytes, not by its path. Bookma
 
 The hash is computed the first time you use a bookmark command, so opening a file costs nothing extra. Bookmarks live in a SQLite database at `$XDG_DATA_HOME/rdr/rdr.sqlite3`, or `~/.local/share/rdr/rdr.sqlite3` when `XDG_DATA_HOME` is unset. Several rdr windows can use it at once; each command reads the latest rows first.
 
+## Resume
+
+In a terminal with the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577), such as Rex, rdr comes back after the terminal restarts. Each time scrolling settles on a new page, rdr tells the terminal the command that reopens the document there: `rdr <absolute path> <page>`, with the page at the top of the screen. Zoom and the position within the page are not kept yet.
+
+Quitting with `q` or `:q` withdraws the command, so a document you closed stays closed. A signal or a lost terminal leaves it in place.
+
+rdr sends nothing unless the terminal sets `OSC7577_TOKEN`. Rex asks before it runs a command no trust rule names, so add a rule for `rdr` to its config if you want documents back without a prompt.
+
 ## Roadmap
 
 These are the steps toward zathura parity. Checked items work today.
@@ -171,6 +181,7 @@ These are the steps toward zathura parity. Checked items work today.
 - [ ] Dual-page view
 - [ ] Reload on file change, automatic and with `R`
 - [ ] Remember the last page of each file
+- [x] Reopen at the same page after a terminal restart (OSC 7577)
 - [x] Bookmarks that survive renames and in-place edits
 - [x] Command line (`:`) with completion
 - [ ] `:open` and `:info`
