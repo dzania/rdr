@@ -19,6 +19,8 @@ pub const Command = enum {
     fit_width,
     open_index,
     open_command_line,
+    /// Opens the file again, as a change on disk does by itself.
+    reload,
 };
 
 /// Commands while the table of contents is shown, as in zathura's index mode.
@@ -296,6 +298,7 @@ pub const Parser = struct {
             '+' => .zoom_in,
             '-' => .zoom_out,
             '=' => .fit_width,
+            'R' => .reload,
             tab => .open_index,
             ':' => .open_command_line,
             'g' => {
@@ -406,9 +409,10 @@ test "reset drops a pending g" {
     try testing.expectEqual(Command.first_page, parser.feed('g'));
 }
 
-test "colon opens the command line" {
+test "colon opens the command line and R reloads" {
     var parser: Parser = .{};
     try testing.expectEqual(Command.open_command_line, parser.feed(':'));
+    try testing.expectEqual(Command.reload, parser.feed('R'));
 }
 
 test "list keys" {

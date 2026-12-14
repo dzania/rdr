@@ -11,6 +11,7 @@ const Index = @import("Index.zig");
 const Line = @import("Line.zig");
 const ListView = @import("ListView.zig");
 const PageCache = @import("PageCache.zig");
+const Source = @import("Source.zig");
 const Store = @import("Store.zig");
 const Tty = @import("Tty.zig");
 const Viewport = @import("Viewport.zig");
@@ -25,7 +26,9 @@ const assert = std.debug.assert;
 
 tty: Tty,
 out: *std.Io.Writer,
-doc: Document,
+/// Owned by the caller, which closes whichever document it holds at the
+/// end. `reload` swaps a new one in.
+doc: *Document,
 /// Shown in the status line.
 title: []const u8,
 medium: kitty.Medium,
@@ -51,9 +54,17 @@ index: ?Index = null,
 notice: ?Notice = null,
 /// Backs a notice made by `say`.
 notice_buffer: [notice_len_max]u8 = undefined,
-/// The file shown, for bookmarks. Null if it could not be opened a second
-/// time, which leaves bookmarks unavailable.
-source: ?Source,
+/// The file shown, for bookmarks and live reload. Null if it could not be
+/// opened a second time, which leaves both unavailable. Owned by the
+/// caller.
+source: ?*Source,
+/// When the file changed on disk, the time to reload it, from
+/// `monotonicNs`. Each change moves it, so a write in parts reloads once.
+reload: ?Reload = null,
+/// Images of the document before a reload that were on screen. Deleted
+/// once `drawPages` has placed their replacements, so a reload does not
+/// flash an empty pane.
+retired: PageCache.Evicted = .{},
 /// Opened by the first bookmark command, so a session without one never
 /// reads the whole file to fingerprint it. Null until then, and after a
 /// failure, so the next command tries again.
@@ -122,19 +133,20 @@ const Shown = struct {
     placement: Viewport.Placement,
 };
 
-/// The file on disk behind the document.
-pub const Source = struct {
-    /// Read-only, open for the whole session: the fingerprint is then of
-    /// the file on screen, even after it is renamed or replaced.
-    fd: std.posix.fd_t,
-    /// Absolute, so the same file always gives the same path.
-    path: []const u8,
+const Reload = struct {
+    due_ns: u64,
+    /// The file was still being written: a reload that fails then says
+    /// nothing, and the next change tries again.
+    quiet: bool,
 };
 
 /// The bookmark database and this document's bookmarks.
 const Library = struct {
     store: Store,
     document: Store.DocumentId,
+    /// The file was reloaded since `document` was found, so it is
+    /// fingerprinted and looked up again before the next use.
+    stale: bool = false,
     /// A copy of the rows on disk, read again before every bookmark command
     /// so another rdr's changes show up.
     bookmarks: Bookmarks = .{},
@@ -150,21 +162,36 @@ const frame_ms = 8;
 /// small print fits.
 const highlight_rects_max = 512;
 
+/// How long a file other than a PDF must be quiet before it is reloaded.
+/// Editors save in one burst well under this, so a save that truncates and
+/// then writes reloads once, with the whole text.
+const reload_quiet_ms = 5;
+/// How long a PDF without its closing `%%EOF` must be quiet before it is
+/// reloaded anyway. A PDF that ends in `%%EOF` reloads at once, which is
+/// what a finished LaTeX run leaves; this covers writers that add bytes
+/// after it.
+const reload_incomplete_ms = 1000;
+
 pub const Error = Document.Error || kitty.Error;
 
 /// Probes the terminal, so the tty must already be in the alternate screen.
 pub fn init(
     tty: Tty,
     out: *std.Io.Writer,
-    doc: Document,
+    doc: *Document,
     title: []const u8,
-    source: ?Source,
+    source: ?*Source,
     first_page: u32,
     resume_session: ?program_resume.Session,
 ) Error!App {
     const size = try tty.size();
     const medium: kitty.Medium = try .probe(tty, out);
     const mouse_units = try tty.probeMouseUnits();
+    if (source) |file| {
+        // Live reload is a convenience: without the watch the viewer runs
+        // as before, and `R` still reloads.
+        tty.watch(file.kq) catch {};
+    }
     return .{
         .tty = tty,
         .out = out,
@@ -187,6 +214,10 @@ pub fn deinit(self: *App) void {
         kitty.delete(self.out, entry.id) catch {};
         self.medium.remove(entry.id);
     }
+    for (self.retired.slice()) |id| {
+        kitty.delete(self.out, id) catch {};
+        self.medium.remove(id);
+    }
     if (self.highlight_sent) {
         kitty.delete(self.out, .highlight) catch {};
         self.medium.remove(.highlight);
@@ -205,10 +236,12 @@ pub fn run(self: *App) Error!void {
 fn loop(self: *App) Error!Exit {
     try self.draw();
     while (true) {
+        const reload_ms = try self.reloadDue();
         // Ticks run on a deadline, not only on a quiet timeout: a trackpad
         // can report faster than the frame rate and would otherwise stall
         // the glide until the swipe ends.
-        const timeout_ms: ?u32 = if (self.gliding()) try self.frameDue() else null;
+        const glide_ms: ?u32 = if (self.gliding()) try self.frameDue() else null;
+        const timeout_ms = earliest(glide_ms, reload_ms);
         // Idle: render the pages next to the screen now, so scrolling onto
         // them later does not stall a frame.
         if (timeout_ms == null and self.prefetch_due) try self.prefetch();
@@ -216,16 +249,111 @@ fn loop(self: *App) Error!Exit {
         if (timeout_ms == null) {
             if (self.resume_session) |*session| try session.update(self.out, self.viewport.page);
         }
-        switch (try self.tty.wait(timeout_ms)) {
-            .quit => return .interrupted,
-            .timeout => {},
-            .resize => {
-                try self.resize();
-                try self.draw();
-            },
-            .input => if (try self.readInput()) |exit| return exit,
+        const events = try self.tty.wait(timeout_ms);
+        if (events.quit) return .interrupted;
+        if (events.resize) {
+            try self.resize();
+            try self.draw();
+        }
+        if (events.watched) self.sourceChanged();
+        if (events.input) {
+            if (try self.readInput()) |exit| return exit;
         }
     }
+}
+
+fn earliest(a: ?u32, b: ?u32) ?u32 {
+    const first = a orelse return b;
+    return @min(first, b orelse first);
+}
+
+/// Schedules a reload for a change on disk: at once for a finished PDF,
+/// after `reload_quiet_ms` for other files, and later for a PDF still
+/// being written.
+fn sourceChanged(self: *App) void {
+    const source = self.source orelse return;
+    switch (source.poll()) {
+        .none => return,
+        .modified => {},
+        // Watching the new file matters more than reloading it: without
+        // the watch, its next change would go unseen.
+        .replaced => source.reopen() catch return,
+    }
+    const delay_ms: u64, const quiet = switch (source.completeness()) {
+        .complete => .{ 0, false },
+        .unknown => .{ reload_quiet_ms, false },
+        .incomplete => .{ reload_incomplete_ms, true },
+    };
+    self.reload = .{ .due_ns = monotonicNs() + delay_ms * std.time.ns_per_ms, .quiet = quiet };
+}
+
+/// Reloads if one is due. Returns the milliseconds until a pending one is.
+fn reloadDue(self: *App) Error!?u32 {
+    const pending = self.reload orelse return null;
+    const now = monotonicNs();
+    if (now < pending.due_ns) {
+        // Rounded up, so the wait does not end just short of the deadline.
+        return @intCast(std.math.divCeil(u64, pending.due_ns - now, std.time.ns_per_ms) catch unreachable);
+    }
+    self.reload = null;
+    try self.reloadDocument(pending.quiet);
+    return null;
+}
+
+/// Opens the file again and shows the new version where the old one was,
+/// at the same zoom. On failure keeps the old version, with a notice
+/// unless `quiet`.
+fn reloadDocument(self: *App, quiet: bool) Error!void {
+    const source = self.source orelse {
+        if (!quiet) self.notice = .{ .text = "cannot reload: the file could not be opened a second time" };
+        return;
+    };
+    var message: [notice_len_max]u8 = undefined;
+    const doc = Document.open(source.path, &message) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.OpenFailed => {
+            if (quiet) return;
+            self.say("cannot reload: {s}", .{std.mem.sliceTo(&message, 0)});
+            return self.draw();
+        },
+    };
+    const top = self.screenTop();
+    // Any notice was about the old version, such as a failed reload.
+    self.notice = null;
+    // The index's entries and the selection point into the old document.
+    if (self.mode == .index) try self.closeOverlay();
+    self.index = null;
+    self.selection = null;
+    self.selection_rects_of = null;
+    self.doc.close();
+    self.doc.* = doc;
+    self.sizes = .{};
+    try self.retireImages();
+    if (self.library) |*library| library.stale = true;
+
+    self.viewport.page_count = doc.page_count;
+    const page = @min(top.page, doc.page_count - 1);
+    // A page that shrank past the position keeps its end in view: `layout`
+    // clamps it.
+    if (!try self.jumpTo(page, if (page == top.page) top.y else 0, "cannot open the page after reloading")) {
+        self.viewport.jump(0, 0);
+    }
+    try self.draw();
+}
+
+/// Takes the old document's images out of the cache. Those on screen go to
+/// `retired`; the rest are deleted now.
+fn retireImages(self: *App) Error!void {
+    for (self.retired.slice()) |id| try kitty.delete(self.out, id);
+    self.retired = .{};
+    const old = self.cache.clear();
+    for (old.slice()) |id| {
+        if (self.shownImage(id)) self.retired.append(id) else try kitty.delete(self.out, id);
+    }
+}
+
+fn shownImage(self: *const App, id: kitty.ImageId) bool {
+    return showsImage(self.shown[0..self.shown_len], id);
 }
 
 /// Runs a glide frame if one is due. Returns the milliseconds until the
@@ -367,7 +495,7 @@ fn copySelection(self: *App) Error!void {
             return;
         },
     };
-    defer text.deinit(self.doc);
+    defer text.deinit(self.doc.*);
     if (text.bytes.len == 0) {
         self.selection = null;
         self.notice = .{ .text = "no text selected" };
@@ -429,6 +557,12 @@ fn pageKey(self: *App, byte: u8) Error!Next {
         .quit => return .quit,
         .open_index => try self.openIndex(),
         .open_command_line => self.command_line = .{},
+        // Draws by itself.
+        .reload => {
+            self.reload = null;
+            try self.reloadDocument(false);
+            return .run;
+        },
         else => self.viewport.apply(command),
     }
     self.redraw = true;
@@ -605,6 +739,10 @@ fn gotoPage(self: *App, number: u32) void {
 fn openLibrary(self: *App) ?*Library {
     if (self.library == null) self.library = self.connect() orelse return null;
     const library = &self.library.?;
+    if (library.stale) {
+        library.document = self.identify(&library.store) orelse return null;
+        library.stale = false;
+    }
     library.store.load(library.document, &library.bookmarks) catch {
         self.say("cannot read bookmarks: {s}", .{library.store.errorMessage()});
         return null;
@@ -612,19 +750,15 @@ fn openLibrary(self: *App) ?*Library {
     return library;
 }
 
-/// Fingerprints the file and finds its document in the database.
+/// Opens the database and finds the document in it.
 fn connect(self: *App) ?Library {
-    const source = self.source orelse {
+    if (self.source == null) {
         self.notice = .{ .text = "bookmarks unavailable: cannot open the file a second time" };
         return null;
-    };
+    }
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = Store.defaultPath(&path_buffer) catch |err| {
         self.say("bookmarks unavailable: {s}", .{describePathError(err)});
-        return null;
-    };
-    const print = fingerprint.ofFile(source.fd) catch {
-        self.notice = .{ .text = "bookmarks unavailable: cannot read the file" };
         return null;
     };
     var message: [notice_len_max]u8 = undefined;
@@ -632,12 +766,24 @@ fn connect(self: *App) ?Library {
         self.say("bookmarks unavailable: {s}", .{std.mem.sliceTo(&message, 0)});
         return null;
     };
-    const document = store.resolve(&print, source.path) catch {
-        self.say("bookmarks unavailable: {s}", .{store.errorMessage()});
+    const document = self.identify(&store) orelse {
         store.close();
         return null;
     };
     return .{ .store = store, .document = document };
+}
+
+/// Fingerprints the file and finds its document in `store`.
+fn identify(self: *App, store: *Store) ?Store.DocumentId {
+    const source = self.source.?;
+    const print = fingerprint.ofFile(source.fd) catch {
+        self.notice = .{ .text = "bookmarks unavailable: cannot read the file" };
+        return null;
+    };
+    return store.resolve(&print, source.path) catch {
+        self.say("bookmarks unavailable: {s}", .{store.errorMessage()});
+        return null;
+    };
 }
 
 fn describePathError(err: Store.PathError) []const u8 {
@@ -821,6 +967,9 @@ fn drawPages(self: *App) Error!void {
     for (self.shown[0..self.shown_len]) |old| {
         if (!showsImage(next[0..laid.len], old.image.id)) try kitty.unplace(self.out, old.image.id, 1);
     }
+    // The new document's pages are placed, so the old ones can go.
+    for (self.retired.slice()) |id| try kitty.delete(self.out, id);
+    self.retired = .{};
     @memcpy(self.shown[0..laid.len], next[0..laid.len]);
     self.shown_len = laid.len;
     self.prefetch_due = true;

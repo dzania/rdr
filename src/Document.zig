@@ -267,3 +267,47 @@ test "render draws straight into the caller's pixels" {
     try doc.render(0, 0.5, &small, .{ .width = 10, .height = 10 });
     for (0..small.len) |index| try testing.expectEqual(0xff, small[index]);
 }
+
+test "Markdown is converted, laid out on A4 pages, and outlined by its headings" {
+    var path_buffer: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buffer, "/tmp/rdr-test-{d}.md", .{std.c.getpid()}, 0);
+    const markdown =
+        \\# Notes
+        \\
+        \\Some *emphasis*, `code`, and a [link](https://example.com).
+        \\
+        \\## Table
+        \\
+        \\| a | b |
+        \\|---|---|
+        \\| 1 | 2 |
+        \\
+    ;
+    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o600));
+    try testing.expect(fd >= 0);
+    try testing.expectEqual(markdown.len, @as(usize, @intCast(std.c.write(fd, markdown, markdown.len))));
+    _ = std.c.close(fd);
+    defer _ = std.c.unlink(path);
+
+    var message: [256]u8 = undefined;
+    const doc = try open(path, &message);
+    defer doc.close();
+    try testing.expectEqual(1, doc.page_count);
+    const size = try doc.pageSize(0);
+    try testing.expectEqual(595, size.width());
+    try testing.expectEqual(842, size.height());
+
+    const entries = try doc.outline();
+    try testing.expectEqual(2, entries.len);
+    try testing.expectEqualStrings("Notes", std.mem.span(entries[0].title));
+    try testing.expectEqualStrings("Table", std.mem.span(entries[1].title));
+    try testing.expectEqual(1, entries[1].depth);
+
+    // The heading is rendered: some pixel in the top band is not white.
+    const image = try imageSize(size, 0.25);
+    const pixels = try testing.allocator.alloc(u8, image.bytes());
+    defer testing.allocator.free(pixels);
+    try doc.render(0, 0.25, pixels, image);
+    const band = pixels[0 .. image.bytes() / 6];
+    try testing.expect(std.mem.indexOfNone(u8, band, &.{0xff}) != null);
+}

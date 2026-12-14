@@ -38,6 +38,12 @@ pub const Evicted = struct {
     ids: [capacity]kitty.ImageId = undefined,
     len: usize = 0,
 
+    pub fn append(self: *Evicted, id: kitty.ImageId) void {
+        assert(self.len < capacity);
+        self.ids[self.len] = id;
+        self.len += 1;
+    }
+
     pub fn slice(self: *const Evicted) []const kitty.ImageId {
         return self.ids[0..self.len];
     }
@@ -87,6 +93,17 @@ pub fn canHold(self: *const PageCache, bytes: u64) bool {
     return on_screen + bytes <= bytes_budget;
 }
 
+/// Empties the cache, as a reload does, and returns every image it held.
+pub fn clear(self: *PageCache) Evicted {
+    var all: Evicted = .{};
+    for (self.entries) |slot| {
+        const entry = slot orelse break;
+        all.append(entry.id);
+    }
+    self.entries = @splat(null);
+    return all;
+}
+
 /// A fresh id for an image about to be inserted. Never reused, so an id
 /// taken for an image that then failed to render is simply skipped.
 pub fn newId(self: *PageCache) kitty.ImageId {
@@ -109,8 +126,7 @@ pub fn insert(self: *PageCache, id: kitty.ImageId, page: u32, scale: f32, width:
         // A full cache always gives up its oldest: more pages are never on
         // screen than `capacity` leaves room for.
         if (!full and !(over and oldest.frame != self.frame)) break;
-        evicted.ids[evicted.len] = oldest.id;
-        evicted.len += 1;
+        evicted.append(oldest.id);
         self.entries[index] = null;
     }
     std.mem.copyBackwards(?Entry, self.entries[1..], self.entries[0 .. capacity - 1]);
@@ -205,4 +221,14 @@ test "canHold counts only images on screen" {
     try testing.expect(cache.canHold(96 << 20));
     _ = cache.get(1, 1);
     try testing.expect(!cache.canHold(96 << 20));
+}
+
+test "clear empties the cache and returns every image" {
+    var cache: PageCache = .{};
+    const first = cache.insert(cache.newId(), 0, 1, 1, 1)[0].id;
+    const second = cache.insert(cache.newId(), 1, 1, 1, 1)[0].id;
+    const all = cache.clear();
+    try testing.expectEqualSlices(kitty.ImageId, &.{ second, first }, all.slice());
+    try testing.expectEqual(null, cache.get(0, 1));
+    try testing.expectEqual(0, cache.clear().len);
 }

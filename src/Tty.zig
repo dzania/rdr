@@ -43,7 +43,16 @@ pub const Size = struct {
     cell_height: u16,
 };
 
-pub const Event = enum { input, resize, quit, timeout };
+/// What `wait` saw. All false on a timeout.
+pub const Events = struct {
+    /// A quit signal arrived.
+    quit: bool = false,
+    resize: bool = false,
+    /// A descriptor passed to `watch` is readable.
+    watched: bool = false,
+    /// Keys, or a hangup, to `read`.
+    input: bool = false,
+};
 
 pub fn open(io: std.Io) Error!Tty {
     const name = for ([_]posix.fd_t{ 0, 1, 2 }) |fd| {
@@ -141,10 +150,11 @@ pub fn size(self: Tty) Error!Size {
     return .{ .rows = winsize.row, .cols = winsize.col, .cell_width = cell_width, .cell_height = cell_height };
 }
 
-/// Blocks until a key arrives, a watched signal is delivered, or
-/// `timeout_ms` passes, if given. Quit beats resize, and both beat pending
-/// input.
-pub fn wait(self: Tty, timeout_ms: ?u32) Error!Event {
+/// Blocks until a key arrives, a signal is delivered, a watched descriptor
+/// is readable, or `timeout_ms` passes, if given. Reports everything that
+/// arrived together: signals and watches fire once, so one left out would
+/// be lost.
+pub fn wait(self: Tty, timeout_ms: ?u32) Error!Events {
     var timeout: c.timespec = undefined;
     if (timeout_ms) |ms| timeout = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(@as(u64, ms % 1000) * std.time.ns_per_ms) };
     while (true) {
@@ -156,12 +166,15 @@ pub fn wait(self: Tty, timeout_ms: ?u32) Error!Event {
             if (posix.errno(count) == .INTR) continue;
             return error.SignalSetupFailed;
         }
-        if (count == 0) return .timeout;
-        var result: Event = .input;
+        var result: Events = .{};
         for (events[0..@intCast(count)]) |event| {
-            if (event.filter != c.EVFILT.SIGNAL) continue;
-            if (event.ident != @backingInt(posix.SIG.WINCH)) return .quit;
-            result = .resize;
+            if (event.filter == c.EVFILT.SIGNAL) {
+                if (event.ident == @backingInt(posix.SIG.WINCH)) result.resize = true else result.quit = true;
+            } else if (event.ident == @as(usize, @intCast(self.file.handle))) {
+                result.input = true;
+            } else {
+                result.watched = true;
+            }
         }
         return result;
     }
@@ -220,6 +233,13 @@ test parseProbeReplies {
     // Incomplete: wait for more.
     try std.testing.expectEqual(null, parseProbeReplies("\x1b[?1016;1$"));
     try std.testing.expectEqual(null, parseProbeReplies("\x1b[?1016;1$y\x1b[?62;2"));
+}
+
+/// Makes `wait` return when `fd` is readable, such as a kqueue of file
+/// watches.
+pub fn watch(self: Tty, fd: posix.fd_t) Error!void {
+    var change = [_]c.Kevent{kevent(@intCast(fd), c.EVFILT.READ)};
+    if (c.kevent(self.kq, &change, change.len, &change, 0, null) < 0) return error.SignalSetupFailed;
 }
 
 /// Reads available input, waiting up to `read_timeout_ds` for the first

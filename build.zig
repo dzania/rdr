@@ -40,6 +40,14 @@ pub fn build(b: *std.Build) void {
         .file = b.path("src/shim.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
     });
+    // Markdown is turned into HTML by md4c, vendored unchanged, so its own
+    // warnings are not rdr's to fix.
+    module.addIncludePath(b.path("vendor/md4c"));
+    module.addCSourceFiles(.{
+        .root = b.path("vendor/md4c"),
+        .files = &.{ "md4c.c", "md4c-html.c", "entity.c" },
+        .flags = &.{"-std=c99"},
+    });
     // Homebrew's libmupdf-third.dylib is a symlink to libmupdf.dylib. Linking
     // both records one install name twice, and dyld then refuses to start the
     // binary ("duplicate linked dylib").

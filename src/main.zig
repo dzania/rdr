@@ -6,6 +6,7 @@
 const std = @import("std");
 const App = @import("App.zig");
 const Document = @import("Document.zig");
+const Source = @import("Source.zig");
 const Tty = @import("Tty.zig");
 const program_resume = @import("program_resume.zig");
 
@@ -41,14 +42,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     // Opened before MuPDF opens the path, so both are most likely the same
-    // file even if it is replaced right now.
+    // file even if it is replaced right now. Without it the viewer still
+    // runs, and bookmarks and live reload say they are unavailable.
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const absolute_path = realpath(path, &path_buffer);
-    const source = if (absolute_path) |absolute| openSource(absolute) else null;
-    defer if (source) |file| closeSource(file);
+    var source: ?Source = if (absolute_path) |absolute| Source.open(std.mem.span(absolute)) catch null else null;
+    defer if (source) |*file| file.close();
 
     var message: [256]u8 = undefined;
-    const doc = Document.open(path, &message) catch {
+    // `var`: a reload replaces it, and the defer closes the one held last.
+    var doc = Document.open(path, &message) catch {
         log.err("{s}: {s}", .{ path, std.mem.sliceTo(&message, 0) });
         return 1;
     };
@@ -65,7 +68,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     else
         null;
 
-    view(doc, std.fs.path.basename(path), source, first_page, resume_session) catch |err| {
+    view(&doc, std.fs.path.basename(path), if (source) |*file| file else null, first_page, resume_session) catch |err| {
         log.err("{s}", .{describe(err)});
         return 1;
     };
@@ -73,9 +76,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 }
 
 fn view(
-    doc: Document,
+    doc: *Document,
     title: []const u8,
-    source: ?App.Source,
+    source: ?*Source,
     first_page: u32,
     resume_session: ?program_resume.Session,
 ) App.Error!void {
@@ -111,20 +114,6 @@ fn resumeSession(
     else
         std.mem.span(realpath(program, buffer) orelse return null);
     return .init(token, resolved, absolute_path);
-}
-
-/// Opens the document a second time for bookmarks, which fingerprint its
-/// bytes and record where it is. Null if that fails: the viewer still runs,
-/// and bookmark commands say they are unavailable.
-fn openSource(absolute: [*:0]const u8) ?App.Source {
-    const fd = std.c.open(absolute, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    if (fd < 0) return null;
-    return .{ .fd = fd, .path = std.mem.span(absolute) };
-}
-
-fn closeSource(source: App.Source) void {
-    // Read-only, so closing cannot lose data.
-    _ = std.c.close(source.fd);
 }
 
 // std.c does not export realpath.
@@ -168,6 +157,7 @@ test {
     _ = @import("Index.zig");
     _ = @import("Line.zig");
     _ = @import("PageCache.zig");
+    _ = @import("Source.zig");
     _ = @import("Tty.zig");
     _ = @import("Viewport.zig");
     _ = @import("clipboard.zig");

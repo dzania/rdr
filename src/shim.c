@@ -1,12 +1,16 @@
 #include "shim.h"
 
 #include <math.h>
+#include <md4c-html.h>
 #include <mupdf/fitz.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 
 struct doc {
+    // The shared context: see context().
     fz_context *ctx;
     fz_document *document;
     int page_count;
@@ -36,9 +40,191 @@ static void set_message(char *message, size_t message_len, const char *text) {
     if (message_len > 0) snprintf(message, message_len, "%s", text);
 }
 
+// Markdown is laid out on A4 pages, so at fit width it reads like a
+// printed page, and a bookmark's position in points stays put.
+#define MARKDOWN_PAGE_WIDTH 595
+#define MARKDOWN_PAGE_HEIGHT 842
+#define MARKDOWN_FONT_SIZE 11
+// Larger files are refused: MuPDF lays out the whole document on open,
+// about 2.5 ms per 10 KB of HTML, so this already takes seconds.
+#define MARKDOWN_BYTES_MAX (16 << 20)
+
+// A GitHub-like look, in the CSS subset MuPDF lays out.
+static const char markdown_head[] =
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>"
+    "@page{margin:42pt 48pt}"
+    "body{font-family:sans-serif;line-height:1.45}"
+    "h1,h2,h3,h4,h5,h6{margin:1.1em 0 .5em;line-height:1.25}"
+    "h1,h2{padding-bottom:.2em;border-bottom:1px solid #d0d7de}"
+    "h1{font-size:1.9em}h2{font-size:1.45em}h3{font-size:1.2em}h4,h5,h6{font-size:1em}"
+    "p,ul,ol,pre,blockquote,table{margin:0 0 .8em}"
+    "code{font-family:monospace;font-size:.9em;background-color:#eff1f3}"
+    "pre{padding:.7em;background-color:#f6f8fa;white-space:pre-wrap}"
+    "pre code{font-size:.85em;background-color:transparent}"
+    "blockquote{margin-left:0;padding-left:.9em;border-left:3pt solid #d0d7de;color:#59636e}"
+    "th,td{padding:.25em .6em;border:1px solid #d0d7de}"
+    "th{font-weight:bold;background-color:#f6f8fa}"
+    "hr{border:0;border-top:1px solid #d0d7de}"
+    "a{color:#0969da;text-decoration:none}"
+    "img{max-width:100%}"
+    "</style></head><body>";
+static const char markdown_tail[] = "</body></html>";
+
+// HTML from md4c, grown with realloc. md4c's callback cannot throw, so a
+// failed allocation is only recorded and reported once md4c returns.
+typedef struct html_sink {
+    char *data;
+    size_t len;
+    size_t cap;
+    int failed;
+} html_sink;
+
+static void sink_append(const MD_CHAR *text, MD_SIZE size, void *user) {
+    html_sink *sink = user;
+    if (sink->failed) return;
+    if (size > sink->cap - sink->len) {
+        size_t cap = sink->cap ? sink->cap : 4096;
+        while (cap - sink->len < size) {
+            if (cap > SIZE_MAX / 2) {
+                sink->failed = 1;
+                return;
+            }
+            cap *= 2;
+        }
+        char *data = realloc(sink->data, cap);
+        if (!data) {
+            sink->failed = 1;
+            return;
+        }
+        sink->data = data;
+        sink->cap = cap;
+    }
+    memcpy(sink->data + sink->len, text, size);
+    sink->len += size;
+}
+
+static int has_suffix(const char *path, const char *suffix) {
+    size_t len = strlen(path);
+    size_t suffix_len = strlen(suffix);
+    return len > suffix_len && strcasecmp(path + len - suffix_len, suffix) == 0;
+}
+
+// MuPDF opens no Markdown itself, so it is known by its extension.
+static int is_markdown(const char *path) {
+    static const char *const suffixes[] = {".md", ".markdown", ".mdown", ".mkd", ".mkdn"};
+    for (size_t i = 0; i < sizeof suffixes / sizeof suffixes[0]; i++) {
+        if (has_suffix(path, suffixes[i])) return 1;
+    }
+    return 0;
+}
+
+// Converts the Markdown at path to HTML and lets MuPDF lay it out, with
+// path's directory as the base for relative images. Can throw.
+static fz_document *open_markdown(fz_context *ctx, const char *path) {
+    html_sink html = {0};
+    fz_buffer *volatile markdown = NULL;
+    fz_buffer *volatile page = NULL;
+    fz_stream *volatile stream = NULL;
+    fz_archive *volatile dir = NULL;
+    char *volatile dir_path = NULL;
+    fz_document *volatile document = NULL;
+    fz_try(ctx) {
+        markdown = fz_read_file(ctx, path);
+        unsigned char *bytes = NULL;
+        size_t len = fz_buffer_storage(ctx, markdown, &bytes);
+        if (len > MARKDOWN_BYTES_MAX) fz_throw(ctx, FZ_ERROR_LIMIT, "Markdown file larger than 16 MiB");
+        sink_append(markdown_head, sizeof markdown_head - 1, &html);
+        int flags = MD_DIALECT_GITHUB;
+        if (md_html((const MD_CHAR *)bytes, (MD_SIZE)len, sink_append, &html, flags, MD_HTML_FLAG_SKIP_UTF8_BOM) != 0) {
+            fz_throw(ctx, FZ_ERROR_FORMAT, "cannot convert the Markdown");
+        }
+        sink_append(markdown_tail, sizeof markdown_tail - 1, &html);
+        if (html.failed) fz_throw(ctx, FZ_ERROR_SYSTEM, "out of memory");
+
+        page = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)html.data, html.len);
+        stream = fz_open_buffer(ctx, page);
+        dir_path = fz_strdup(ctx, path);
+        char *slash = strrchr(dir_path, '/');
+        if (slash == dir_path) slash[1] = 0; // A file in the root directory.
+        else if (slash) *slash = 0;
+        else strcpy(dir_path, ".");
+        dir = fz_open_directory(ctx, dir_path);
+        document = fz_open_document_with_stream_and_dir(ctx, "text/html", stream, dir);
+        fz_layout_document(ctx, document, MARKDOWN_PAGE_WIDTH, MARKDOWN_PAGE_HEIGHT, MARKDOWN_FONT_SIZE);
+    }
+    fz_always(ctx) {
+        free(html.data);
+        fz_free(ctx, dir_path);
+        fz_drop_archive(ctx, dir);
+        fz_drop_stream(ctx, stream);
+        fz_drop_buffer(ctx, page);
+        fz_drop_buffer(ctx, markdown);
+    }
+    fz_catch(ctx) {
+        fz_drop_document(ctx, document);
+        fz_rethrow(ctx);
+    }
+    return document;
+}
+
+// PDFs up to this size are read into memory on open; see open_file.
+#define PDF_IN_MEMORY_BYTES_MAX (64 << 20)
+
+// Opens path, reading a PDF into memory first. pdflatex rewrites its PDF
+// in place, and MuPDF reads a document opened by path as pages need it:
+// a page shown during a compile would then be read from a half-written
+// file. Can throw.
+static fz_document *open_file(fz_context *ctx, const char *path) {
+    struct stat st;
+    int in_memory = has_suffix(path, ".pdf") && stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+                    st.st_size <= PDF_IN_MEMORY_BYTES_MAX;
+    if (!in_memory) return fz_open_document(ctx, path);
+    fz_buffer *volatile bytes = NULL;
+    fz_document *document = NULL;
+    fz_try(ctx) {
+        bytes = fz_read_file(ctx, path);
+        // Keeps its own reference to the buffer.
+        document = fz_open_document_with_buffer(ctx, "application/pdf", bytes);
+    }
+    fz_always(ctx) {
+        fz_drop_buffer(ctx, bytes);
+    }
+    fz_catch(ctx) {
+        fz_rethrow(ctx);
+    }
+    return document;
+}
+
+// One context for every document, made on first use and kept for the
+// process. A reload then opens the new version with MuPDF's fonts and
+// caches warm, which halves the time to lay out Markdown and removes
+// spikes of 200 ms. Not thread-safe: rdr opens and renders on one thread.
+static fz_context *shared_context;
+
+static fz_context *context(void) {
+    if (shared_context) return shared_context;
+    fz_context *ctx = fz_new_context(NULL, NULL, FZ_STORE_DEFAULT);
+    if (!ctx) return NULL;
+    fz_set_error_callback(ctx, discard, NULL);
+    fz_set_warning_callback(ctx, discard, NULL);
+    volatile int registered = 0;
+    fz_try(ctx) {
+        fz_register_document_handlers(ctx);
+        registered = 1;
+    }
+    fz_catch(ctx) {
+        fz_ignore_error(ctx);
+    }
+    if (!registered) {
+        fz_drop_context(ctx);
+        return NULL;
+    }
+    shared_context = ctx;
+    return ctx;
+}
+
 static void drop(fz_context *ctx, fz_document *document) {
     fz_drop_document(ctx, document);
-    fz_drop_context(ctx);
 }
 
 int doc_open(const char *path, doc **out, int *page_count_out, char *message, size_t message_len) {
@@ -46,20 +232,17 @@ int doc_open(const char *path, doc **out, int *page_count_out, char *message, si
     *page_count_out = 0;
     set_message(message, message_len, "");
 
-    fz_context *ctx = fz_new_context(NULL, NULL, FZ_STORE_DEFAULT);
+    fz_context *ctx = context();
     if (!ctx) {
         set_message(message, message_len, "cannot create MuPDF context");
         return DOC_E_NOMEM;
     }
-    fz_set_error_callback(ctx, discard, NULL);
-    fz_set_warning_callback(ctx, discard, NULL);
 
     // Volatile: written inside fz_try and read after a possible longjmp.
     fz_document *volatile document = NULL;
     volatile int page_count = 0;
     fz_try(ctx) {
-        fz_register_document_handlers(ctx);
-        document = fz_open_document(ctx, path);
+        document = is_markdown(path) ? open_markdown(ctx, path) : open_file(ctx, path);
         page_count = fz_count_pages(ctx, document);
     }
     fz_catch(ctx) {

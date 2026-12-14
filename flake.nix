@@ -24,6 +24,7 @@
             fileset = pkgs.lib.fileset.unions [
               ./build.zig
               ./src
+              ./vendor
             ];
           };
 

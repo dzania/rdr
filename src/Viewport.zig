@@ -291,7 +291,7 @@ pub fn apply(self: *Viewport, command: Command) void {
     const line = line_rows * self.cell.height;
     const half_page = self.area.height / 2;
     switch (command) {
-        .quit, .open_index, .open_command_line => unreachable, // The caller handles them.
+        .quit, .open_index, .open_command_line, .reload => unreachable, // The caller handles them.
         .scroll_down => return self.addPending(line),
         .scroll_up => return self.addPending(-@as(i64, line)),
         .half_page_down => return self.addPending(half_page),
@@ -304,6 +304,7 @@ pub fn apply(self: *Viewport, command: Command) void {
         .quit,
         .open_index,
         .open_command_line,
+        .reload,
         .scroll_down,
         .scroll_up,
         .half_page_down,

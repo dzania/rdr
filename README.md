@@ -72,6 +72,18 @@ rdr <file> [page]
 
 `page` is 1-based.
 
+rdr opens PDF, EPUB, XPS, CBZ, and Markdown (`.md`, `.markdown`). Markdown follows GitHub's dialect, with tables, task lists, and strikethrough, and is laid out on A4 pages. Relative image paths resolve from the file's directory.
+
+## Live reload
+
+rdr watches the file it shows and reloads it when it changes, keeping the page, the position on it, and the zoom. Edit LaTeX or Markdown in one pane and read the result in another.
+
+A PDF reloads as soon as its writer adds the closing `%%EOF`, so a LaTeX or Typst build shows up before the compiler exits. A file swapped in by a rename, as some editors save, is followed too. While a file is half-written, or broken, rdr keeps showing the last version that opened and says why in the status line.
+
+On an M-series Mac, a recompiled 30-page LaTeX paper is on screen about 7 ms after pdflatex writes its last byte. Markdown is laid out in full on every save, so the time grows with the file: about 20 ms for a 20 KB README and about 80 ms for 120 KB.
+
+`R` reloads by hand.
+
 ## Keybindings
 
 ### Document
@@ -86,6 +98,7 @@ rdr <file> [page]
 | `gg` / `G` | First / last page |
 | `+` / `-` | Zoom in / out |
 | `=` | Fit width |
+| `R` | Reload the file |
 | `Tab` | Open the index |
 | `:` | Open the command line |
 | `Esc` | Clear the selection |
@@ -163,6 +176,7 @@ These are the steps toward zathura parity. Checked items work today.
 - [x] Zoom and fit to width
 - [x] Index (table of contents)
 - [x] Mouse text selection with copy to clipboard
+- [x] Live reload, and Markdown
 - [ ] Search: `/`, `?`, `n`, `N`
 - [ ] Count prefixes: `10G`, `5j`
 - [ ] Follow links (`f`) and show link targets (`F`)
