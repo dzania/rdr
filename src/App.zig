@@ -8,6 +8,7 @@ const Bookmarks = @import("Bookmarks.zig");
 const CommandLine = @import("CommandLine.zig");
 const Document = @import("Document.zig");
 const Index = @import("Index.zig");
+const Line = @import("Line.zig");
 const ListView = @import("ListView.zig");
 const PageCache = @import("PageCache.zig");
 const Store = @import("Store.zig");
@@ -67,9 +68,16 @@ list: ListView = .{},
 selection: ?Selection = null,
 /// The terminal holds the highlight tile.
 highlight_sent: bool = false,
-/// Highlight placements are on screen.
-highlight_shown: bool = false,
-/// The selection changed since the last `draw`.
+/// Highlight placements on screen, numbered from 1.
+highlight_placed: u32 = 0,
+/// The selection's rectangles in page points, for `selection_rects_of`.
+/// MuPDF walks the page's text to find them, so they are kept until the
+/// selection changes instead of being found again on every glide frame.
+selection_rects: [highlight_rects_max]Document.Rect = undefined,
+selection_rects_len: usize = 0,
+selection_rects_of: ?Selection = null,
+/// Something changed since the last `draw`. `readInput` draws once per
+/// read, or leaves it to the next glide frame.
 redraw: bool = false,
 /// When the last glide frame ran, from `monotonicNs`.
 frame_ns: u64 = 0,
@@ -242,7 +250,8 @@ fn monotonicNs() u64 {
 
 /// Handles one read of terminal input. Null unless the viewer should stop.
 fn readInput(self: *App) Error!?Exit {
-    var buffer: [64]u8 = undefined;
+    // Room for a burst of mouse reports, about 12 bytes each, in one read.
+    var buffer: [4096]u8 = undefined;
     const bytes = try self.tty.read(&buffer);
     if (bytes.len == 0) return .interrupted; // The terminal hung up.
     for (bytes) |byte| {
@@ -258,9 +267,10 @@ fn readInput(self: *App) Error!?Exit {
         if (next == .quit) return .user;
     }
     if (self.decoder.flush()) try self.escapeKey();
-    // A drag reports every pixel moved, so the highlight is redrawn once
-    // per read rather than once per report.
-    if (self.redraw) try self.draw();
+    // Drawn once per read, not once per key or report: a drag reports every
+    // pixel moved and a trackpad many wheel steps. During a glide the next
+    // frame draws anyway, and a frame now would show the old position.
+    if (self.redraw and !self.gliding()) try self.draw();
     return null;
 }
 
@@ -278,7 +288,7 @@ fn escapeKey(self: *App) Error!void {
         },
     }
     self.notice = null;
-    try self.draw();
+    self.redraw = true;
 }
 
 fn mouse(self: *App, event: input.Mouse) Error!void {
@@ -289,7 +299,6 @@ fn mouse(self: *App, event: input.Mouse) Error!void {
 }
 
 /// Scrolls the page in small steps, or moves the index or list selection.
-/// Drawn after the read, by `run`: a trackpad sends many reports at once.
 fn wheel(self: *App, up: bool) void {
     self.parser.reset();
     self.notice = null;
@@ -307,8 +316,7 @@ fn gliding(self: *const App) bool {
 }
 
 /// A press starts a selection on the page under the pointer, a drag
-/// extends it within that page, and the release copies its text. Redrawn
-/// after the read, by `run`.
+/// extends it within that page, and the release copies its text.
 fn selectText(self: *App, event: input.Mouse) Error!void {
     if (self.mode != .page) return;
     if (self.shown_len == 0) return;
@@ -423,7 +431,7 @@ fn pageKey(self: *App, byte: u8) Error!Next {
         .open_command_line => self.command_line = .{},
         else => self.viewport.apply(command),
     }
-    try self.draw();
+    self.redraw = true;
     return .run;
 }
 
@@ -436,7 +444,7 @@ fn indexKey(self: *App, byte: u8) Error!Next {
         .select => try self.select(),
         else => self.index.?.apply(command),
     }
-    try self.draw();
+    self.redraw = true;
     return .run;
 }
 
@@ -501,7 +509,7 @@ fn select(self: *App) Error!void {
 fn jumpTo(self: *App, page: u32, y_pt: f32, comptime failed: []const u8) Error!bool {
     assert(page < self.viewport.page_count);
     assert(y_pt >= 0);
-    const size = self.doc.pageSize(page) catch |err| switch (err) {
+    const size = self.pageSize(page) catch |err| switch (err) {
         error.PageFailed => {
             self.notice = .{ .text = failed };
             return false;
@@ -511,19 +519,18 @@ fn jumpTo(self: *App, page: u32, y_pt: f32, comptime failed: []const u8) Error!b
     // `draw` gets the same scale for this page, so the offset matches its
     // image. Bounded by the image height, so it fits in a u32.
     const scale = self.viewport.scale(size);
-    const y_clamped = @min(y_pt, size.height);
+    const y_clamped = @min(y_pt, size.height());
     self.viewport.jump(page, @intFromFloat(y_clamped * scale));
     return true;
 }
 
-/// Edits the command line, or runs it on Enter. Drawn after the read, by
-/// `run`, so a pasted line is drawn once.
+/// Edits the command line, or runs it on Enter. Only ever sets `redraw`:
+/// clearing it would drop a change an earlier key in the same read made.
 fn lineKey(self: *App, byte: u8) Error!Next {
     const line = &self.command_line.?;
-    self.redraw = true;
     switch (input.lineKey(byte)) {
-        .ignore => self.redraw = false,
-        .insert => |printable| self.redraw = line.insert(printable),
+        .ignore => return .run,
+        .insert => |printable| if (!line.insert(printable)) return .run,
         // Backspace on an empty line closes it, as in vim and zathura.
         .delete_char => if (line.len == 0) {
             self.command_line = null;
@@ -540,9 +547,11 @@ fn lineKey(self: *App, byte: u8) Error!Next {
             const typed = line.*;
             self.command_line = null;
             self.notice = null;
+            self.redraw = true;
             return self.runCommand(typed.text());
         },
     }
+    self.redraw = true;
     return .run;
 }
 
@@ -749,7 +758,7 @@ fn listKey(self: *App, byte: u8) Error!Next {
         .select => if (try self.jumpToBookmarkAt(self.list.selected)) try self.closeOverlay(),
         else => self.list.apply(list_command, self.library.?.bookmarks.len),
     }
-    try self.draw();
+    self.redraw = true;
     return .run;
 }
 
@@ -800,19 +809,17 @@ fn drawPages(self: *App) Error!void {
     for (laid, next[0..laid.len]) |placement, *shown| {
         const image = try self.pageImage(placement.page);
         shown.* = .{ .image = image, .placement = placement };
-        // `imageSize` predicts MuPDF's rounding; cut to the real image
-        // anyway, so a difference can never ask for pixels it lacks.
-        var rect = placement.rect;
-        rect.width = @min(rect.width, image.width -| rect.x);
-        rect.height = @min(rect.height, image.height -| rect.y);
-        if (rect.width == 0 or rect.height == 0) continue;
+        // Layout measured the page with `measure`, which also sized its
+        // image, so the crop lies within it.
+        assert(placement.rect.x + placement.rect.width <= image.width);
+        assert(placement.rect.y + placement.rect.height <= image.height);
         try self.out.print("\x1b[{d};{d}H", .{ placement.pane_y / cell.height + 1, placement.pane_x / cell.width + 1 });
         // Placement 1 again, so the terminal moves the image's earlier
         // placement instead of adding one.
-        try kitty.place(self.out, image.id, 1, rect, .{ .x = 0, .y = placement.pane_y % cell.height, .z = 0 });
+        try kitty.place(self.out, image.id, 1, placement.rect, .{ .x = 0, .y = placement.pane_y % cell.height, .z = 0 });
     }
     for (self.shown[0..self.shown_len]) |old| {
-        if (!showsImage(next[0..laid.len], old.image.id)) try kitty.unplace(self.out, old.image.id);
+        if (!showsImage(next[0..laid.len], old.image.id)) try kitty.unplace(self.out, old.image.id, 1);
     }
     @memcpy(self.shown[0..laid.len], next[0..laid.len]);
     self.shown_len = laid.len;
@@ -827,37 +834,56 @@ fn showsImage(shown: []const Shown, id: kitty.ImageId) bool {
     return false;
 }
 
-/// Covers the selected text, if its page is on screen, replacing any
-/// earlier highlight.
+/// Covers the selected text, if its page is on screen. The last frame's
+/// placements are moved rather than removed and added again, and only the
+/// ones left over are removed.
 fn drawHighlight(self: *App) Error!void {
-    try self.clearHighlight();
-    const selection = self.selection orelse return;
-    const shown = self.shownPage(selection.page) orelse return;
-    var rects: [highlight_rects_max]Document.Rect = undefined;
-    const found = self.doc.highlight(selection.page, selection.anchor, selection.head, &rects) catch |err| switch (err) {
+    const selection = self.selection orelse return self.clearHighlight();
+    const shown = self.shownPage(selection.page) orelse return self.clearHighlight();
+    const rects = self.selectionRects(selection) catch |err| switch (err) {
         error.TextFailed => {
             self.selection = null;
             self.notice = .{ .text = text_failed };
-            return;
+            return self.clearHighlight();
         },
     };
-    if (found.len == 0) return;
-    if (!self.highlight_sent) {
-        try highlight.transmit(self.out, self.medium);
-        self.highlight_sent = true;
-    }
     var placement: u32 = 1;
-    for (found) |rect| {
+    for (rects) |rect| {
         const pane = shown.placement.paneRect(imageRect(rect, shown.image)) orelse continue;
+        if (!self.highlight_sent) {
+            try highlight.transmit(self.out, self.medium);
+            self.highlight_sent = true;
+        }
         placement = try highlight.place(self.out, pane, self.viewport.cell.width, self.viewport.cell.height, placement);
     }
-    self.highlight_shown = placement > 1;
+    if (placement == 1) return self.clearHighlight();
+    var stale = self.highlight_placed;
+    while (stale >= placement) : (stale -= 1) try kitty.unplace(self.out, .highlight, stale);
+    self.highlight_placed = placement - 1;
 }
 
 fn clearHighlight(self: *App) Error!void {
-    if (!self.highlight_shown) return;
+    if (self.highlight_placed == 0) return;
     try kitty.unplaceAll(self.out, .highlight);
-    self.highlight_shown = false;
+    self.highlight_placed = 0;
+}
+
+/// `selection`'s rectangles, from `selection_rects` while it has not
+/// changed since they were found.
+fn selectionRects(self: *App, selection: Selection) Document.TextError![]const Document.Rect {
+    if (self.selection_rects_of) |cached| {
+        if (cached.page == selection.page and
+            std.meta.eql(cached.anchor, selection.anchor) and
+            std.meta.eql(cached.head, selection.head))
+        {
+            return self.selection_rects[0..self.selection_rects_len];
+        }
+    }
+    self.selection_rects_of = null;
+    const found = try self.doc.highlight(selection.page, selection.anchor, selection.head, &self.selection_rects);
+    self.selection_rects_len = found.len;
+    self.selection_rects_of = selection;
+    return found;
 }
 
 /// `rect`, in page points, as whole pixels of `image`: rounded outwards
@@ -884,231 +910,85 @@ fn toPixel(value: f32, limit: u32) u32 {
 /// overlay closes.
 fn hidePage(self: *App) Error!void {
     try self.clearHighlight();
-    for (self.shown[0..self.shown_len]) |shown| try kitty.unplace(self.out, shown.image.id);
+    for (self.shown[0..self.shown_len]) |shown| try kitty.unplace(self.out, shown.image.id, 1);
     self.shown_len = 0;
 }
 
 /// One entry per row above the status line.
 fn drawIndex(self: *App) Error!void {
-    try self.hidePage();
     const index = &self.index.?;
-    const rows = self.size.rows - 1;
+    const rows = try self.beginOverlay();
     index.scrollIntoView(rows);
-    // Autowrap off, so a title with wide characters cannot spill onto the
-    // next row.
-    try self.out.writeAll("\x1b[?7l");
     var entry: ?usize = index.top;
     for (1..rows + 1) |row| {
         try self.out.print("\x1b[{d};1H\x1b[2K", .{row});
         const current = entry orelse continue;
-        try drawEntry(self.out, index.*, current, self.size.cols);
+        const item = index.items[current];
+        const marker = if (!index.hasChildren(current)) "  " else if (index.isExpanded(current)) "\u{25be} " else "\u{25b8} ";
+        const page: ?u32 = if (item.page < 0) null else @intCast(item.page);
+        try self.drawRow(current == index.selected, @intCast(item.depth), marker, std.mem.span(item.title), page);
         entry = index.nextVisible(current);
     }
     try self.out.writeAll("\x1b[?7h");
 }
 
-/// Indent, a marker if the entry has children, the title, and the page
-/// number at the right edge. The selected entry is in reverse video.
-fn drawEntry(out: *std.Io.Writer, index: Index, entry: usize, cols: u16) std.Io.Writer.Error!void {
-    const item = index.items[entry];
-    const selected = entry == index.selected;
-    var label_buffer: [16]u8 = undefined;
-    const label = if (item.page < 0) "" else std.fmt.bufPrint(&label_buffer, "{d}", .{item.page + 1}) catch
-        unreachable; // A c_int has at most 10 digits.
-
-    var line: Line = .{ .out = out, .columns = cols };
-    if (selected) try out.writeAll("\x1b[7m");
-    for (0..@intCast(item.depth)) |_| try line.write("  ", line.columns);
-    const marker = if (!index.hasChildren(entry)) "  " else if (index.isExpanded(entry)) "\u{25be} " else "\u{25b8} ";
-    try line.write(marker, line.columns);
-    // One column stays free between the title and the page number.
-    try line.write(std.mem.span(item.title), line.columns -| (label.len + 1));
-    try line.padTo(label.len);
-    try line.write(label, line.columns);
-    if (selected) try out.writeAll("\x1b[27m");
-}
-
-/// One bookmark per row above the status line: its name, and its page at
-/// the right edge.
+/// One bookmark per row above the status line.
 fn drawList(self: *App) Error!void {
-    try self.hidePage();
     const items = self.library.?.bookmarks.slice();
-    const rows = self.size.rows - 1;
+    const rows = try self.beginOverlay();
     self.list.scrollIntoView(rows);
-    // Autowrap off, as in `drawIndex`.
-    try self.out.writeAll("\x1b[?7l");
     for (1..rows + 1) |row| {
         try self.out.print("\x1b[{d};1H\x1b[2K", .{row});
         const index = self.list.top + row - 1;
         if (index >= items.len) continue;
-        try drawBookmark(self.out, &items[index], index == self.list.selected, self.size.cols);
+        try self.drawRow(index == self.list.selected, 0, "  ", items[index].name(), items[index].page);
     }
     try self.out.writeAll("\x1b[?7h");
 }
 
-fn drawBookmark(out: *std.Io.Writer, bookmark: *const Bookmarks.Bookmark, selected: bool, cols: u16) std.Io.Writer.Error!void {
+/// Hides the page for the index or the bookmark list, and turns autowrap
+/// off so a title with wide characters cannot spill onto the next row.
+/// The caller turns it back on. Returns the rows above the status line.
+fn beginOverlay(self: *App) Error!usize {
+    try self.hidePage();
+    try self.out.writeAll("\x1b[?7l");
+    return self.size.rows - 1;
+}
+
+/// An overlay row: `depth` two-column indents, `marker`, `text`, and the
+/// 1-based number of `page` at the right edge. Reverse video if selected.
+fn drawRow(self: *App, selected: bool, depth: usize, marker: []const u8, text: []const u8, page: ?u32) Error!void {
     var label_buffer: [16]u8 = undefined;
-    const label = std.fmt.bufPrint(&label_buffer, "{d}", .{@as(u64, bookmark.page) + 1}) catch
-        unreachable; // A u32 has at most 10 digits.
-    var line: Line = .{ .out = out, .columns = cols };
-    if (selected) try out.writeAll("\x1b[7m");
-    try line.write("  ", line.columns);
-    try line.write(bookmark.name(), line.columns -| (label.len + 1));
+    const label = if (page) |index| std.fmt.bufPrint(&label_buffer, "{d}", .{@as(u64, index) + 1}) catch
+        unreachable // A u32 has at most 10 digits.
+    else "";
+    var line: Line = .{ .out = self.out, .columns = self.size.cols };
+    if (selected) try self.out.writeAll("\x1b[7m");
+    for (0..depth) |_| try line.write("  ", line.columns);
+    try line.write(marker, line.columns);
+    // One column stays free between the text and the page number.
+    try line.write(text, line.columns -| (label.len + 1));
     try line.padTo(label.len);
     try line.write(label, line.columns);
-    if (selected) try out.writeAll("\x1b[27m");
-}
-
-/// Text for one row, cut to its width. Wide characters count as two
-/// columns and everything else as one, so combining marks are over-counted:
-/// the row then ends a little short, which is harmless, where under-counting
-/// would push the page number off the edge.
-const Line = struct {
-    out: *std.Io.Writer,
-    /// Columns left in the row.
-    columns: usize,
-
-    /// Writes `text`, cut to `columns_max` columns. Control characters,
-    /// which a title could use to send escape sequences, become spaces, and
-    /// invalid UTF-8 becomes U+FFFD.
-    fn write(self: *Line, text: []const u8, columns_max: usize) std.Io.Writer.Error!void {
-        var budget = @min(columns_max, self.columns);
-        var rest = text;
-        while (rest.len > 0) {
-            const char = nextChar(rest);
-            const width = columnWidth(char.code_point);
-            // A wide character in the last free column would overflow it.
-            if (width > budget) break;
-            switch (char.code_point) {
-                0x00...0x1f, 0x7f...0x9f => try self.out.writeByte(' '),
-                std.unicode.replacement_character => try self.out.writeAll("\u{fffd}"),
-                else => try self.out.writeAll(rest[0..char.len]),
-            }
-            rest = rest[char.len..];
-            budget -= width;
-            self.columns -= width;
-        }
-    }
-
-    /// Writes spaces until `columns` columns are left.
-    fn padTo(self: *Line, columns: usize) std.Io.Writer.Error!void {
-        while (self.columns > columns) : (self.columns -= 1) try self.out.writeByte(' ');
-    }
-};
-
-const Char = struct {
-    /// U+FFFD for invalid UTF-8.
-    code_point: u21,
-    /// Bytes used, at least 1.
-    len: usize,
-};
-
-/// Decodes the first character of `text`, which is not empty. Invalid
-/// UTF-8 uses its lead byte and any continuation bytes after it, up to the
-/// length the lead byte claims, so a valid character right after a bad lead
-/// byte is not swallowed.
-fn nextChar(text: []const u8) Char {
-    assert(text.len > 0);
-    const bad: Char = .{ .code_point = std.unicode.replacement_character, .len = 1 };
-    // utf8Decode does not check single bytes, so a byte that cannot start a
-    // sequence must not reach it.
-    const len = std.unicode.utf8ByteSequenceLength(text[0]) catch return bad;
-    if (len <= text.len) {
-        if (std.unicode.utf8Decode(text[0..len])) |code_point| {
-            return .{ .code_point = code_point, .len = len };
-        } else |_| {}
-    }
-    var used: usize = 1;
-    while (used < len and used < text.len and text[used] & 0xc0 == 0x80) used += 1;
-    return .{ .code_point = bad.code_point, .len = used };
-}
-
-/// Columns a terminal gives `code_point`: 2 for East Asian Wide and
-/// Fullwidth characters and wide emoji, else 1. The ranges cover the main
-/// blocks rather than every assigned code point. Where they are loose they
-/// err toward 2, which costs a column of padding instead of the page number.
-fn columnWidth(code_point: u21) usize {
-    // Sorted and disjoint (checked below), so the scan can stop early.
-    for (wide_ranges) |range| {
-        if (code_point < range[0]) return 1;
-        if (code_point <= range[1]) return 2;
-    }
-    return 1;
-}
-
-/// Inclusive code point ranges that `columnWidth` counts as two columns.
-const wide_ranges = [_][2]u21{
-    .{ 0x1100, 0x115f }, // Hangul Jamo initial consonants.
-    .{ 0x231a, 0x231b }, // Watch, hourglass.
-    .{ 0x2329, 0x232a }, // Angle brackets.
-    .{ 0x23e9, 0x23f3 }, // Media control emoji.
-    .{ 0x25fd, 0x25fe },
-    .{ 0x2614, 0x2615 },
-    .{ 0x2648, 0x2653 }, // Zodiac.
-    .{ 0x26a1, 0x26a1 },
-    .{ 0x26bd, 0x26be },
-    .{ 0x26c4, 0x26c5 },
-    .{ 0x26d4, 0x26d4 },
-    .{ 0x26ea, 0x26ea },
-    .{ 0x26f2, 0x26f5 },
-    .{ 0x26fa, 0x26fd },
-    .{ 0x2705, 0x2705 },
-    .{ 0x270a, 0x270b },
-    .{ 0x2728, 0x2728 },
-    .{ 0x274c, 0x274e },
-    .{ 0x2753, 0x2757 },
-    .{ 0x2795, 0x2797 },
-    .{ 0x27b0, 0x27bf },
-    .{ 0x2b1b, 0x2b1c },
-    .{ 0x2b50, 0x2b55 },
-    .{ 0x2e80, 0x303e }, // CJK radicals through CJK punctuation.
-    .{ 0x3041, 0x33ff }, // Kana, Bopomofo, Hangul compatibility, CJK compatibility.
-    .{ 0x3400, 0x4dbf }, // CJK extension A.
-    .{ 0x4e00, 0x9fff }, // CJK unified ideographs.
-    .{ 0xa000, 0xa4cf }, // Yi.
-    .{ 0xa960, 0xa97f }, // Hangul Jamo extended A.
-    .{ 0xac00, 0xd7a3 }, // Hangul syllables.
-    .{ 0xf900, 0xfaff }, // CJK compatibility ideographs.
-    .{ 0xfe10, 0xfe19 }, // Vertical forms.
-    .{ 0xfe30, 0xfe6f }, // CJK compatibility forms, small forms.
-    .{ 0xff00, 0xff60 }, // Fullwidth forms.
-    .{ 0xffe0, 0xffe6 },
-    .{ 0x16fe0, 0x16fe4 },
-    .{ 0x17000, 0x18cff }, // Tangut, Khitan.
-    .{ 0x1aff0, 0x1b2ff }, // Kana supplement and extensions, Nushu.
-    .{ 0x1f004, 0x1f004 },
-    .{ 0x1f0cf, 0x1f0cf },
-    .{ 0x1f18e, 0x1f18e },
-    .{ 0x1f191, 0x1f19a },
-    .{ 0x1f200, 0x1f2ff }, // Enclosed ideographic supplement.
-    .{ 0x1f300, 0x1f64f }, // Pictographs and emoticons.
-    .{ 0x1f680, 0x1f6ff }, // Transport and map symbols.
-    .{ 0x1f7e0, 0x1f7eb },
-    .{ 0x1f90c, 0x1f9ff }, // Supplemental symbols and pictographs.
-    .{ 0x1fa70, 0x1faff },
-    .{ 0x20000, 0x2fffd }, // CJK extensions B and later.
-    .{ 0x30000, 0x3fffd },
-};
-
-comptime {
-    for (wide_ranges) |range| assert(range[0] <= range[1]);
-    for (wide_ranges[0 .. wide_ranges.len - 1], wide_ranges[1..]) |range, next| assert(range[1] < next[0]);
+    if (selected) try self.out.writeAll("\x1b[27m");
 }
 
 /// `page`'s image at the current zoom, rendered and transmitted first if
 /// the terminal does not have it.
 fn pageImage(self: *App, page: u32) Error!PageCache.Entry {
-    const scale = try self.pageScale(page, self.viewport.zoom);
-    if (self.cache.get(page, scale)) |entry| return entry;
+    const measured = try self.measure(page, self.viewport.zoom);
+    if (self.cache.get(page, measured.scale)) |entry| return entry;
 
-    var pixmap = try self.doc.render(page, scale);
-    defer pixmap.deinit(self.doc);
-    const entry, const evicted = self.cache.insert(page, scale, pixmap.width, pixmap.height);
+    const size = measured.size;
+    // MuPDF draws straight into the object the terminal reads.
+    var upload: kitty.Upload = try .begin(self.medium, self.cache.newId(), size.width, size.height, .rgb);
+    errdefer upload.cancel();
+    try self.doc.render(page, measured.scale, upload.pixels, size);
+    const entry, const evicted = self.cache.insert(upload.id, page, measured.scale, size.width, size.height);
     // An evicted image that was on screen is either placed again this
     // frame or unplaced after it; unplacing a deleted image is harmless.
     for (evicted.slice()) |id| try kitty.delete(self.out, id);
-    const image: kitty.Image = .{ .pixels = pixmap.pixels, .width = pixmap.width, .height = pixmap.height };
-    try kitty.transmit(self.out, self.medium, entry.id, image, .quiet);
+    try upload.send(self.out, .quiet);
     return entry;
 }
 
@@ -1128,16 +1008,12 @@ fn prefetch(self: *App) Error!void {
 fn prefetchPage(self: *App, page: u32) Error!void {
     // A damaged page is reported when it scrolls into view, not ahead of
     // time.
-    const scale = self.pageScale(page, self.viewport.zoom) catch |err| switch (err) {
+    const measured = self.measure(page, self.viewport.zoom) catch |err| switch (err) {
         error.PageFailed => return,
         else => return err,
     };
-    if (self.cache.contains(page, scale)) return;
-    const size = self.imageSize(page, scale) catch |err| switch (err) {
-        error.PageFailed => return,
-        else => return err,
-    };
-    if (!self.cache.canHold(@as(u64, size.width) * size.height * 3)) return;
+    if (self.cache.contains(page, measured.scale)) return;
+    if (!self.cache.canHold(measured.size.bytes())) return;
     _ = self.pageImage(page) catch |err| switch (err) {
         error.PageFailed, error.RenderFailed => return,
         else => return err,
@@ -1151,8 +1027,7 @@ const PageSizes = struct {
     zoom: f32,
 
     pub fn size(self: PageSizes, page: u32) Error!Viewport.Size {
-        const scale = try self.app.pageScale(page, self.zoom);
-        return self.app.imageSize(page, scale);
+        return (try self.app.measure(page, self.zoom)).size;
     }
 };
 
@@ -1160,30 +1035,34 @@ fn pageSizes(self: *App) PageSizes {
     return .{ .app = self, .zoom = self.viewport.zoom };
 }
 
-fn pageScale(self: *App, page: u32, zoom: f32) Error!f32 {
-    return Viewport.scaleOf(zoom, self.viewport.area.width, try self.pageSize(page));
+/// A page's render scale and the size of its image at that scale.
+const Measured = struct {
+    scale: f32,
+    size: Viewport.Size,
+};
+
+/// `page`'s render scale at `zoom`, and its image size at that scale,
+/// without rendering it.
+fn measure(self: *App, page: u32, zoom: f32) Error!Measured {
+    const entry = try self.sizeEntry(page);
+    const scale = Viewport.scaleOf(zoom, self.viewport.area.width, entry.points);
+    if (entry.scale != scale) {
+        entry.pixels = try Document.imageSize(entry.points, scale);
+        entry.scale = scale;
+    }
+    return .{ .scale = scale, .size = entry.pixels };
 }
 
 fn pageSize(self: *App, page: u32) Error!Document.PageSize {
-    if (self.sizes.find(page)) |entry| return entry.points;
-    const points = try self.doc.pageSize(page);
-    _ = self.sizes.add(page, points);
-    return points;
+    return (try self.sizeEntry(page)).points;
 }
 
-/// The size of `page`'s image at `scale`, without rendering it.
-fn imageSize(self: *App, page: u32, scale: f32) Error!Viewport.Size {
-    const entry = self.sizes.find(page) orelse self.sizes.add(page, try self.doc.pageSize(page));
-    if (entry.scale != scale) {
-        const pixels = try self.doc.imageSize(page, scale);
-        entry.scale = scale;
-        entry.pixels = .{ .width = pixels.width, .height = pixels.height };
-    }
-    return entry.pixels;
+fn sizeEntry(self: *App, page: u32) Error!*SizeCache.Entry {
+    return self.sizes.find(page) orelse self.sizes.add(page, try self.doc.pageSize(page));
 }
 
 /// Sizes of the pages around the screen. A frame asks for each several
-/// times, and each answer from MuPDF loads the page.
+/// times, and MuPDF loads the page to measure it.
 const SizeCache = struct {
     const capacity = 16;
 
@@ -1220,15 +1099,15 @@ const SizeCache = struct {
 test SizeCache {
     var cache: SizeCache = .{};
     try std.testing.expectEqual(null, cache.find(3));
-    const entry = cache.add(3, .{ .width = 10, .height = 20 });
+    const entry = cache.add(3, .init(10, 20));
     try std.testing.expectEqual(entry, cache.find(3).?);
     try std.testing.expectEqual(0, entry.scale);
     // Full, the oldest goes first, round robin.
-    for (0..SizeCache.capacity) |page| _ = cache.add(@intCast(100 + page), .{ .width = 1, .height = 1 });
+    for (0..SizeCache.capacity) |page| _ = cache.add(@intCast(100 + page), .init(1, 1));
     try std.testing.expectEqual(null, cache.find(3));
     try std.testing.expectEqual(SizeCache.capacity, cache.len);
     try std.testing.expect(cache.find(100 + SizeCache.capacity - 1) != null);
-    _ = cache.add(7, .{ .width = 1, .height = 1 });
+    _ = cache.add(7, .init(1, 1));
     try std.testing.expectEqual(null, cache.find(100));
     try std.testing.expect(cache.find(101) != null);
 }
@@ -1245,7 +1124,7 @@ fn drawStatus(self: *App) Error!void {
         // column takes at least a byte, so this many bytes always fit.
         const room = line.columns -| 2; // The colon and the cursor.
         try line.write(":", line.columns);
-        try line.write(tail(command_line.text(), room), room);
+        try line.write(Line.tail(command_line.text(), room), room);
         try self.out.writeAll("\x1b[7m");
         try line.write(" ", line.columns);
         try self.out.writeAll("\x1b[27m");
@@ -1271,77 +1150,6 @@ fn drawStatus(self: *App) Error!void {
     // `Line` turns control characters into spaces: the title and SQLite's
     // messages come from outside rdr.
     try line.write(status.buffered(), line.columns);
-}
-
-/// The last `len` bytes of `text` at most, starting on a whole UTF-8
-/// character.
-fn tail(text: []const u8, len: usize) []const u8 {
-    if (text.len <= len) return text;
-    var start = text.len - len;
-    while (start < text.len and text[start] & 0xc0 == 0x80) start += 1;
-    return text[start..];
-}
-
-test tail {
-    try std.testing.expectEqualStrings("abc", tail("abc", 5));
-    try std.testing.expectEqualStrings("bc", tail("abc", 2));
-    try std.testing.expectEqualStrings("b", tail("\u{e9}b", 2));
-    try std.testing.expectEqualStrings("\u{e9}b", tail("a\u{e9}b", 3));
-    try std.testing.expectEqualStrings("", tail("abc", 0));
-}
-
-fn testLine(text: []const u8, cols: usize, label_len: usize) ![]const u8 {
-    const state = struct {
-        var buffer: [64]u8 = undefined;
-    };
-    var out: std.Io.Writer = .fixed(&state.buffer);
-    var line: Line = .{ .out = &out, .columns = cols };
-    try line.write(text, line.columns -| (label_len + 1));
-    try line.padTo(label_len);
-    return out.buffered();
-}
-
-test Line {
-    try std.testing.expectEqualStrings("ab   ", try testLine("ab", 5, 0));
-    try std.testing.expectEqualStrings("abc ", try testLine("abcdef", 5, 1));
-    try std.testing.expectEqualStrings("a\u{e9}cd ", try testLine("a\u{e9}cdef", 5, 0));
-    try std.testing.expectEqualStrings("a b c ", try testLine("a\x1bb\u{9b}c", 6, 0));
-    try std.testing.expectEqualStrings("\u{fffd}x ", try testLine("\xffx", 3, 0));
-    try std.testing.expectEqualStrings("", try testLine("abc", 0, 0));
-    try std.testing.expectEqualStrings("", try testLine("abc", 2, 3));
-}
-
-test "Line keeps the characters after invalid UTF-8" {
-    // 0xE9 is Latin-1 é and claims a 3-byte sequence here.
-    try std.testing.expectEqualStrings("\u{fffd}ab ", try testLine("\xe9ab", 4, 0));
-    try std.testing.expectEqualStrings("Caf\u{fffd} au ", try testLine("Caf\xe9 au lait", 8, 0));
-    // A cut-short sequence is one replacement, not one per byte.
-    try std.testing.expectEqualStrings("\u{fffd}x ", try testLine("\xe2\x82x", 3, 0));
-    // So is a sequence cut off by the end of the text.
-    try std.testing.expectEqualStrings("a\u{fffd}  ", try testLine("a\xe2\x82", 4, 0));
-    // A stray continuation byte.
-    try std.testing.expectEqualStrings("\u{fffd}\u{fffd}a ", try testLine("\x80\xbfa", 4, 0));
-}
-
-test "Line counts wide characters as two columns" {
-    // Two columns each, so three fit in 6 and the pad is one space.
-    try std.testing.expectEqualStrings("\u{7b2c}\u{4e00}\u{7ae0} ", try testLine("\u{7b2c}\u{4e00}\u{7ae0}\u{6982}", 7, 0));
-    // A wide character never takes the last free column.
-    try std.testing.expectEqualStrings("a\u{7b2c}  ", try testLine("a\u{7b2c}\u{4e00}", 5, 0));
-    // The label's columns stay free.
-    try std.testing.expectEqualStrings("\u{7b2c}\u{4e00} ", try testLine("\u{7b2c}\u{4e00}\u{7ae0}", 8, 3));
-}
-
-test columnWidth {
-    try std.testing.expectEqual(1, columnWidth('a'));
-    try std.testing.expectEqual(1, columnWidth(0xe9));
-    try std.testing.expectEqual(1, columnWidth(0x25b8)); // The index marker.
-    try std.testing.expectEqual(2, columnWidth(0x4e00));
-    try std.testing.expectEqual(2, columnWidth(0xac00));
-    try std.testing.expectEqual(2, columnWidth(0xff21)); // Fullwidth A.
-    try std.testing.expectEqual(2, columnWidth(0x1f600)); // Grinning face.
-    try std.testing.expectEqual(2, columnWidth(0x20000));
-    try std.testing.expectEqual(1, columnWidth(0x10ffff));
 }
 
 test imageRect {

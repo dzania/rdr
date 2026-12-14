@@ -32,13 +32,6 @@ Or add it to a nix-darwin flake:
   };
 
   outputs = { nix-darwin, rdr, ... }: {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    nix-darwin.url = "github:nix-darwin/nix-darwin";
-    rdr.url = "github:dzania/rdr";
-    rdr.inputs.nixpkgs.follows = "nixpkgs";
-  };
-
-  outputs = { nix-darwin, rdr, ... }: {
     darwinConfigurations.my-mac = nix-darwin.lib.darwinSystem {
       modules = [
         ({ pkgs, ... }: {

@@ -166,6 +166,7 @@ test parsePage {
 test {
     _ = @import("App.zig");
     _ = @import("Index.zig");
+    _ = @import("Line.zig");
     _ = @import("PageCache.zig");
     _ = @import("Tty.zig");
     _ = @import("Viewport.zig");
@@ -174,6 +175,8 @@ test {
     _ = @import("input.zig");
     _ = @import("sqlite.zig");
     _ = @import("Bookmarks.zig");
+    _ = @import("Document.zig");
+    _ = @import("kitty.zig");
     _ = @import("fingerprint.zig");
     _ = @import("Store.zig");
     _ = @import("CommandLine.zig");

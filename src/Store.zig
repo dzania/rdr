@@ -65,7 +65,7 @@ pub fn open(path: [:0]const u8, message: []u8) Error!Store {
     const db: sqlite.Db = try .open(path, message);
     var store: Store = .{ .db = db };
     store.setUp() catch |err| {
-        copyZ(message, store.errorMessage());
+        sqlite.copyMessage(message, store.errorMessage());
         db.close();
         return err;
     };
@@ -257,13 +257,6 @@ fn fail(self: *Store, err: Error) Error {
 fn keepMessage(self: *Store, text: []const u8) void {
     self.message_len = @min(text.len, self.message_buffer.len);
     @memcpy(self.message_buffer[0..self.message_len], text[0..self.message_len]);
-}
-
-fn copyZ(buffer: []u8, text: []const u8) void {
-    assert(buffer.len > 0);
-    const len = @min(text.len, buffer.len - 1);
-    @memcpy(buffer[0..len], text[0..len]);
-    buffer[len] = 0;
 }
 
 pub const PathError = error{ NoHome, PathTooLong, CreateDirFailed };

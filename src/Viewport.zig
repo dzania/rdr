@@ -58,10 +58,8 @@ comptime {
     assert(ease_numerator < ease_denominator);
 }
 
-pub const Size = struct {
-    width: u32,
-    height: u32,
-};
+/// A page image's size in pixels.
+pub const Size = Document.ImageSize;
 
 /// A position on the pane in pixels from its top-left corner.
 pub const Point = struct {
@@ -158,10 +156,10 @@ pub fn resize(self: *Viewport, pane: Tty.Size) void {
 /// `image_bytes_max`. Pure, so every caller gets the same value for the
 /// same page and the page cache keeps hitting.
 pub fn scaleOf(zoom: f32, area_width: u32, size: Document.PageSize) f32 {
-    assert(size.width > 0);
-    assert(size.height > 0);
-    const fit_width = @as(f32, @floatFromInt(area_width)) / size.width;
-    const scale_max = @sqrt(image_bytes_max / (3 * size.width * size.height));
+    assert(size.width() > 0);
+    assert(size.height() > 0);
+    const fit_width = @as(f32, @floatFromInt(area_width)) / size.width();
+    const scale_max = @sqrt(image_bytes_max / (3 * size.width() * size.height()));
     return @min(zoom * fit_width, scale_max);
 }
 
@@ -169,7 +167,7 @@ pub fn scaleOf(zoom: f32, area_width: u32, size: Document.PageSize) f32 {
 /// the cap for this page, so zooming in past the cap does nothing instead
 /// of piling up steps that zooming out must undo.
 pub fn scale(self: *Viewport, size: Document.PageSize) f32 {
-    const fit_width = @as(f32, @floatFromInt(self.area.width)) / size.width;
+    const fit_width = @as(f32, @floatFromInt(self.area.width)) / size.width();
     const capped = scaleOf(self.zoom, self.area.width, size);
     if (self.zoom * fit_width > capped) self.zoom = capped / fit_width;
     return scaleOf(self.zoom, self.area.width, size);
@@ -609,11 +607,11 @@ test "zoom keeps the top-left point and fit-width resets it" {
 
 test "scale fits the page width and caps large images" {
     var viewport = testViewport(0, 1);
-    const a4: Document.PageSize = .{ .width = 595, .height = 842 };
+    const a4: Document.PageSize = .init(595, 842);
     try testing.expectApproxEqAbs(100.0 / 595.0, viewport.scale(a4), 1e-6);
 
     viewport.zoom = zoom_max;
-    const huge: Document.PageSize = .{ .width = 10, .height = 10_000 };
+    const huge: Document.PageSize = .init(10, 10_000);
     const capped = viewport.scale(huge);
     try testing.expect(viewport.zoom < zoom_max);
     try testing.expectEqual(capped, viewport.scale(huge));

@@ -30,9 +30,6 @@ const mac_key = ":mac=";
 const mac_len = Sha256.digest_length * 2;
 
 const encoder = std.base64.standard.Encoder;
-/// Bytes encoded per chunk. A multiple of 3, so chunks need no padding
-/// until the last one.
-const chunk_len = 3 * 64;
 
 pub const Error = error{
     /// The sequence would pass `sequence_len_max` or `argv_len_max`.
@@ -90,7 +87,8 @@ pub fn report(buffer: *[sequence_len_max]u8, token: Token, stamp: Stamp, argv: [
     out.writeAll(":argv=") catch return error.TooLong;
     for (argv, 0..) |argument, argument_index| {
         if (argument_index > 0) out.writeByte(',') catch return error.TooLong;
-        writeBase64(&out, argument) catch return error.TooLong;
+        // Arguments are short, so encoding three bytes per write is fine.
+        encoder.encodeWriter(&out, argument) catch return error.TooLong;
     }
     return finish(&out, token) catch error.TooLong;
 }
@@ -129,16 +127,6 @@ fn finish(out: *Writer, token: Token) Writer.Error![]const u8 {
     const sequence = out.buffered();
     assert(sequence.len <= sequence_len_max);
     return sequence;
-}
-
-fn writeBase64(out: *Writer, text: []const u8) Writer.Error!void {
-    var encoded: [encoder.calcSize(chunk_len)]u8 = undefined;
-    var rest = text;
-    while (rest.len > 0) {
-        const chunk = rest[0..@min(chunk_len, rest.len)];
-        try out.writeAll(encoder.encode(&encoded, chunk));
-        rest = rest[chunk.len..];
-    }
 }
 
 fn checkProgram(program: []const u8) error{Unreportable}!void {

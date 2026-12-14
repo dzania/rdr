@@ -29,27 +29,21 @@ const Spec = struct {
     argument: Argument,
 };
 
-/// Sorted by name, so completion offers them in order.
+/// Sorted by name, so completion offers them in order. `:q` is an alias
+/// that `find` resolves, not a spec: offering it to Tab would stop `q`
+/// from completing to `quit`.
 const specs = [_]Spec{
     .{ .name = "bdelete", .kind = .bookmark_delete, .argument = .bookmark },
     .{ .name = "bjump", .kind = .bookmark_jump, .argument = .bookmark },
     .{ .name = "blist", .kind = .bookmark_list, .argument = .none },
     .{ .name = "bmark", .kind = .bookmark_set, .argument = .bookmark },
-    .{ .name = "q", .kind = .quit, .argument = .none },
     .{ .name = "quit", .kind = .quit, .argument = .none },
 };
 
-/// What Tab completes the command name from. `q` is left out: it is a
-/// shorthand, and offering it would stop `q` from completing to `quit`.
+/// What Tab completes the command name from.
 pub const names = blk: {
-    var result: [specs.len - 1][]const u8 = undefined;
-    var len: usize = 0;
-    for (specs) |spec| {
-        if (std.mem.eql(u8, spec.name, "q")) continue;
-        result[len] = spec.name;
-        len += 1;
-    }
-    assert(len == result.len);
+    var result: [specs.len][]const u8 = undefined;
+    for (specs, &result) |spec, *name| name.* = spec.name;
     const final = result;
     break :blk &final;
 };
@@ -98,6 +92,7 @@ pub fn describe(err: ParseError) []const u8 {
 }
 
 fn find(name: []const u8) ?Spec {
+    if (std.mem.eql(u8, name, "q")) return find("quit");
     for (specs) |spec| {
         if (std.mem.eql(u8, spec.name, name)) return spec;
     }
@@ -201,6 +196,8 @@ test completionTarget {
     try testing.expectEqual(null, completionTarget("bjump intro "));
     try testing.expectEqual(null, completionTarget("blist "));
     try testing.expectEqual(null, completionTarget("nope x"));
+    // `q` is an alias of `quit`, which takes no argument.
+    try testing.expectEqual(null, completionTarget("q x"));
 }
 
 test "complete finds the longest shared start" {

@@ -136,7 +136,9 @@ fn check(status: c_int) Error!void {
     if (status != c.SQLITE_OK) return error.SqliteFailed;
 }
 
-fn copyMessage(buffer: []u8, text: []const u8) void {
+/// Copies `text` into `buffer` as a NUL-terminated string, cut short if it
+/// does not fit.
+pub fn copyMessage(buffer: []u8, text: []const u8) void {
     assert(buffer.len > 0);
     const len = @min(text.len, buffer.len - 1);
     @memcpy(buffer[0..len], text[0..len]);

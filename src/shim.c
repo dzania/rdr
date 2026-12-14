@@ -94,7 +94,13 @@ void doc_close(doc *d) {
     free(d);
 }
 
-int doc_page_size(doc *d, int page, float *w_pt, float *h_pt) {
+// The page's bounds, scaled and rounded to whole pixels as
+// fz_new_pixmap_from_page rounds them.
+static fz_irect pixel_box(fz_rect bounds, float scale) {
+    return fz_round_rect(fz_transform_rect(bounds, fz_scale(scale, scale)));
+}
+
+int doc_page_bounds(doc *d, int page, doc_rect *out) {
     fz_context *ctx = d->ctx;
     fz_page *volatile loaded = NULL;
     fz_rect bounds = fz_empty_rect;
@@ -110,11 +116,12 @@ int doc_page_size(doc *d, int page, float *w_pt, float *h_pt) {
         return DOC_E_PAGE;
     }
 
+    // !(w > 0) also catches NaN; infinite corners make x0 or w infinite.
     float w = bounds.x1 - bounds.x0;
     float h = bounds.y1 - bounds.y0;
     if (!(w > 0) || !(h > 0)) return DOC_E_PAGE;
-    *w_pt = w;
-    *h_pt = h;
+    if (!isfinite(bounds.x0) || !isfinite(bounds.y0) || !isfinite(w) || !isfinite(h)) return DOC_E_PAGE;
+    *out = (doc_rect){.x0 = bounds.x0, .y0 = bounds.y0, .x1 = bounds.x1, .y1 = bounds.y1};
     return DOC_OK;
 }
 
@@ -228,23 +235,8 @@ int doc_outline(doc *d, doc_outline_item **items, int *count) {
     return DOC_OK;
 }
 
-int doc_image_size(doc *d, int page, float scale, int *w, int *h) {
-    fz_context *ctx = d->ctx;
-    fz_page *volatile loaded = NULL;
-    fz_rect bounds = fz_empty_rect;
-    fz_try(ctx) {
-        loaded = fz_load_page(ctx, d->document, page);
-        bounds = fz_bound_page(ctx, loaded);
-    }
-    fz_always(ctx) {
-        fz_drop_page(ctx, loaded);
-    }
-    fz_catch(ctx) {
-        fz_ignore_error(ctx);
-        return DOC_E_PAGE;
-    }
-    // What fz_new_pixmap_from_page does to size its pixmap.
-    fz_irect box = fz_round_rect(fz_transform_rect(bounds, fz_scale(scale, scale)));
+int doc_image_size(doc_rect bounds, float scale, int *w, int *h) {
+    fz_irect box = pixel_box(fz_make_rect(bounds.x0, bounds.y0, bounds.x1, bounds.y1), scale);
     int width = box.x1 - box.x0;
     int height = box.y1 - box.y0;
     if (width < 1 || height < 1) return DOC_E_PAGE;
@@ -253,50 +245,36 @@ int doc_image_size(doc *d, int page, float scale, int *w, int *h) {
     return DOC_OK;
 }
 
-int doc_render(doc *d, int page, float scale, doc_pixmap *out) {
+int doc_render(doc *d, int page, float scale, unsigned char *samples, int w, int h) {
     fz_context *ctx = d->ctx;
     fz_page *volatile loaded = NULL;
-    fz_pixmap *volatile rendered = NULL;
+    fz_pixmap *volatile pixmap = NULL;
+    fz_device *volatile device = NULL;
     fz_try(ctx) {
         loaded = fz_load_page(ctx, d->document, page);
-        rendered = fz_new_pixmap_from_page(ctx, loaded, fz_scale(scale, scale),
-                                           fz_device_rgb(ctx), 0);
+        // The same box fz_new_pixmap_from_page draws into, but over the
+        // caller's samples, and as big as the caller made them.
+        fz_matrix ctm = fz_scale(scale, scale);
+        fz_irect box = pixel_box(fz_bound_page(ctx, loaded), scale);
+        box.x1 = box.x0 + w;
+        box.y1 = box.y0 + h;
+        pixmap = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_rgb(ctx), box, NULL, 0, samples);
+        fz_clear_pixmap_with_value(ctx, pixmap, 0xff);
+        device = fz_new_draw_device(ctx, ctm, pixmap);
+        fz_run_page(ctx, loaded, device, fz_identity, NULL);
+        fz_close_device(ctx, device);
     }
     fz_always(ctx) {
+        fz_drop_device(ctx, device);
+        // Leaves samples alone: the pixmap does not own them.
+        fz_drop_pixmap(ctx, pixmap);
         fz_drop_page(ctx, loaded);
     }
     fz_catch(ctx) {
         fz_ignore_error(ctx);
         return DOC_E_RENDER;
     }
-
-    fz_pixmap *pixmap = rendered;
-    int w = fz_pixmap_width(ctx, pixmap);
-    int h = fz_pixmap_height(ctx, pixmap);
-    ptrdiff_t stride = fz_pixmap_stride(ctx, pixmap);
-    size_t row_len = (size_t)w * 3;
-    if (w < 1 || h < 1 || fz_pixmap_components(ctx, pixmap) != 3 ||
-        stride < (ptrdiff_t)row_len) {
-        fz_drop_pixmap(ctx, pixmap);
-        return DOC_E_RENDER;
-    }
-
-    // Drop any row padding in place. Row y moves from y * stride down to
-    // y * row_len, which never overlaps a row that has not moved yet.
-    unsigned char *samples = fz_pixmap_samples(ctx, pixmap);
-    if ((size_t)stride != row_len) {
-        for (size_t y = 1; y < (size_t)h; y++) {
-            memmove(samples + y * row_len, samples + y * (size_t)stride, row_len);
-        }
-    }
-
-    *out = (doc_pixmap){.samples = samples, .w = w, .h = h, .owner = pixmap};
     return DOC_OK;
-}
-
-void doc_pixmap_drop(doc *d, doc_pixmap *pixmap) {
-    fz_drop_pixmap(d->ctx, pixmap->owner);
-    *pixmap = (doc_pixmap){0};
 }
 
 // Makes d->text the structured text of page. The old page's text is dropped

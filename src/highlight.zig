@@ -25,11 +25,10 @@ const z = 1;
 
 /// Sends the tile as image `kitty.ImageId.highlight`.
 pub fn transmit(out: *Writer, medium: kitty.Medium) (Writer.Error || error{StoreFailed})!void {
-    // 128 KiB on the stack, once per run.
-    var pixels: [tile_width * tile_height * colour.len]u8 = undefined;
-    for (0..tile_width * tile_height) |index| pixels[index * colour.len ..][0..colour.len].* = colour;
-    const image: kitty.Image = .{ .pixels = &pixels, .width = tile_width, .height = tile_height, .format = .rgba };
-    try kitty.transmit(out, medium, .highlight, image, .quiet);
+    var upload: kitty.Upload = try .begin(medium, .highlight, tile_width, tile_height, .rgba);
+    errdefer upload.cancel();
+    @memset(std.mem.bytesAsSlice([colour.len]u8, upload.pixels), colour);
+    try upload.send(out, .quiet);
 }
 
 /// One placement: a crop of the tile drawn at a pixel position.

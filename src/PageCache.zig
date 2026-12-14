@@ -87,12 +87,20 @@ pub fn canHold(self: *const PageCache, bytes: u64) bool {
     return on_screen + bytes <= bytes_budget;
 }
 
-/// Adds the image of `page` at `scale` under a fresh id and returns it with
-/// the images evicted to make room. The caller transmits the new image and
-/// deletes the evicted ones.
-pub fn insert(self: *PageCache, page: u32, scale: f32, width: u32, height: u32) struct { Entry, Evicted } {
-    const entry: Entry = .{ .id = @fromBackingInt(self.next_id), .page = page, .scale = scale, .width = width, .height = height, .frame = self.frame };
+/// A fresh id for an image about to be inserted. Never reused, so an id
+/// taken for an image that then failed to render is simply skipped.
+pub fn newId(self: *PageCache) kitty.ImageId {
+    const id: kitty.ImageId = @fromBackingInt(self.next_id);
     self.next_id += 1;
+    return id;
+}
+
+/// Adds the image of `page` at `scale`, under `id` from `newId`, and returns
+/// it with the images evicted to make room. The caller transmits the new
+/// image and deletes the evicted ones.
+pub fn insert(self: *PageCache, id: kitty.ImageId, page: u32, scale: f32, width: u32, height: u32) struct { Entry, Evicted } {
+    assert(@backingInt(id) < self.next_id);
+    const entry: Entry = .{ .id = id, .page = page, .scale = scale, .width = width, .height = height, .frame = self.frame };
     var evicted: Evicted = .{};
     while (self.lru()) |index| {
         const oldest = self.entries[index].?;
@@ -133,7 +141,7 @@ const testing = std.testing;
 
 test "get finds an image only at the same page and scale" {
     var cache: PageCache = .{};
-    const entry, const evicted = cache.insert(4, 1.5, 100, 200);
+    const entry, const evicted = cache.insert(cache.newId(), 4, 1.5, 100, 200);
     try testing.expectEqual(0, evicted.len);
     try testing.expectEqual(entry.id, cache.get(4, 1.5).?.id);
     try testing.expectEqual(null, cache.get(4, 2.0));
@@ -142,8 +150,8 @@ test "get finds an image only at the same page and scale" {
 
 test "ids are fresh and never a reserved id" {
     var cache: PageCache = .{};
-    const first = cache.insert(0, 1, 1, 1)[0].id;
-    const second = cache.insert(1, 1, 1, 1)[0].id;
+    const first = cache.insert(cache.newId(), 0, 1, 1, 1)[0].id;
+    const second = cache.insert(cache.newId(), 1, 1, 1, 1)[0].id;
     try testing.expect(first != kitty.ImageId.probe);
     try testing.expect(first != kitty.ImageId.highlight);
     try testing.expect(first != second);
@@ -151,12 +159,12 @@ test "ids are fresh and never a reserved id" {
 
 test "a full cache evicts the least recently used image" {
     var cache: PageCache = .{};
-    const page0 = cache.insert(0, 1, 1, 1)[0].id;
-    const page1 = cache.insert(1, 1, 1, 1)[0].id;
-    for (2..capacity) |page| _ = cache.insert(@intCast(page), 1, 1, 1);
+    const page0 = cache.insert(cache.newId(), 0, 1, 1, 1)[0].id;
+    const page1 = cache.insert(cache.newId(), 1, 1, 1, 1)[0].id;
+    for (2..capacity) |page| _ = cache.insert(cache.newId(), @intCast(page), 1, 1, 1);
     _ = cache.get(0, 1); // Page 1 is now the oldest.
 
-    const evicted = cache.insert(capacity, 1, 1, 1)[1];
+    const evicted = cache.insert(cache.newId(), capacity, 1, 1, 1)[1];
     try testing.expectEqualSlices(kitty.ImageId, &.{page1}, evicted.slice());
     try testing.expectEqual(null, cache.get(1, 1));
     try testing.expectEqual(page0, cache.get(0, 1).?.id);
@@ -170,15 +178,15 @@ test "the byte budget evicts old images but not ones on screen" {
     var cache: PageCache = .{};
     // Each is 96 MiB: 3 bytes a pixel, 1024 x 32768.
     const tall = 32 * mib_side;
-    _ = cache.insert(0, 1, mib_side, tall);
+    _ = cache.insert(cache.newId(), 0, 1, mib_side, tall);
     cache.beginFrame();
-    _ = cache.insert(1, 1, mib_side, tall);
-    _ = cache.insert(2, 1, mib_side, tall);
+    _ = cache.insert(cache.newId(), 1, 1, mib_side, tall);
+    _ = cache.insert(cache.newId(), 2, 1, mib_side, tall);
     // Three would pass 256 MiB: the one from the earlier frame goes.
     try testing.expectEqual(null, cache.get(0, 1));
     // A fourth on screen goes over the budget rather than evict a page in
     // view.
-    const evicted = cache.insert(3, 1, mib_side, tall)[1];
+    const evicted = cache.insert(cache.newId(), 3, 1, mib_side, tall)[1];
     try testing.expectEqual(0, evicted.len);
     try testing.expect(cache.get(1, 1) != null);
     try testing.expect(cache.total() > bytes_budget);
@@ -187,8 +195,8 @@ test "the byte budget evicts old images but not ones on screen" {
 test "canHold counts only images on screen" {
     var cache: PageCache = .{};
     const tall = 32 * mib_side;
-    _ = cache.insert(0, 1, mib_side, tall);
-    _ = cache.insert(1, 1, mib_side, tall);
+    _ = cache.insert(cache.newId(), 0, 1, mib_side, tall);
+    _ = cache.insert(cache.newId(), 1, 1, mib_side, tall);
     try testing.expect(!cache.canHold(96 << 20));
     cache.beginFrame();
     // Both are from an earlier frame now, and could be evicted.

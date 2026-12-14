@@ -34,21 +34,34 @@ pub const Text = struct {
 /// A table of contents entry. See `doc_outline_item` in `shim.h`.
 pub const OutlineItem = shim.doc_outline_item;
 
-/// Page size in points (1/72 inch).
+/// A page's extent in points (1/72 inch).
 pub const PageSize = struct {
-    width: f32,
-    height: f32,
+    /// In the page's own coordinates, which need not start at 0. Kept
+    /// whole because MuPDF's pixel rounding depends on where it starts.
+    bounds: Rect,
+
+    /// A page of `width` by `height` points starting at 0.
+    pub fn init(width_pt: f32, height_pt: f32) PageSize {
+        return .{ .bounds = .{ .x0 = 0, .y0 = 0, .x1 = width_pt, .y1 = height_pt } };
+    }
+
+    pub fn width(self: PageSize) f32 {
+        return self.bounds.x1 - self.bounds.x0;
+    }
+
+    pub fn height(self: PageSize) f32 {
+        return self.bounds.y1 - self.bounds.y0;
+    }
 };
 
-/// A rendered page: packed 8-bit RGB, 3 bytes per pixel, no row padding.
-pub const Pixmap = struct {
-    pixels: []const u8,
+/// Image size in pixels.
+pub const ImageSize = struct {
     width: u32,
     height: u32,
-    raw: shim.doc_pixmap,
 
-    pub fn deinit(self: *Pixmap, doc: Document) void {
-        shim.doc_pixmap_drop(doc.handle, &self.raw);
+    /// Bytes of packed 8-bit RGB.
+    pub fn bytes(self: ImageSize) usize {
+        return @as(usize, self.width) * self.height * 3;
     }
 };
 
@@ -73,9 +86,9 @@ pub fn close(self: Document) void {
 pub fn pageSize(self: Document, page: u32) Error!PageSize {
     assert(page < self.page_count);
     var size: PageSize = undefined;
-    try check(shim.doc_page_size(self.handle, @intCast(page), &size.width, &size.height));
-    assert(size.width > 0);
-    assert(size.height > 0);
+    try check(shim.doc_page_bounds(self.handle, @intCast(page), &size.bounds));
+    assert(size.width() > 0);
+    assert(size.height() > 0);
     return size;
 }
 
@@ -104,36 +117,30 @@ pub fn outline(self: Document) OutlineError![]OutlineItem {
     return result;
 }
 
-/// Image size in pixels.
-pub const ImageSize = struct {
-    width: u32,
-    height: u32,
-};
-
-/// The size of the image `render` makes for `page` at `scale`, without
-/// rendering it.
-pub fn imageSize(self: Document, page: u32, scale: f32) Error!ImageSize {
-    assert(page < self.page_count);
+/// The size of the image of a page of `size` at `scale`, rounded as MuPDF
+/// rounds it. Pure: nothing is loaded.
+pub fn imageSize(size: PageSize, scale: f32) error{PageFailed}!ImageSize {
     assert(scale > 0);
     var width: c_int = 0;
     var height: c_int = 0;
-    try check(shim.doc_image_size(self.handle, @intCast(page), scale, &width, &height));
+    if (shim.doc_image_size(size.bounds, scale, &width, &height) != shim.DOC_OK) return error.PageFailed;
     assert(width > 0);
     assert(height > 0);
     return .{ .width = @intCast(width), .height = @intCast(height) };
 }
 
-/// Renders `page` at `scale` pixels per point. Release with `Pixmap.deinit`.
-pub fn render(self: Document, page: u32, scale: f32) Error!Pixmap {
+/// Renders `page` at `scale` pixels per point into `pixels`, packed 8-bit
+/// RGB of `size`, normally `imageSize` of the page. Writing straight into
+/// the caller's memory saves a copy of the whole image.
+pub fn render(self: Document, page: u32, scale: f32, pixels: []u8, size: ImageSize) Error!void {
     assert(page < self.page_count);
     assert(scale > 0);
-    var raw: shim.doc_pixmap = undefined;
-    try check(shim.doc_render(self.handle, @intCast(page), scale, &raw));
-    const width: u32 = @intCast(raw.w);
-    const height: u32 = @intCast(raw.h);
-    assert(width > 0);
-    assert(height > 0);
-    return .{ .pixels = raw.samples[0 .. @as(usize, width) * height * 3], .width = width, .height = height, .raw = raw };
+    assert(size.width > 0);
+    assert(size.height > 0);
+    assert(size.width <= std.math.maxInt(c_int));
+    assert(size.height <= std.math.maxInt(c_int));
+    assert(pixels.len == size.bytes());
+    try check(shim.doc_render(self.handle, @intCast(page), scale, pixels.ptr, @intCast(size.width), @intCast(size.height)));
 }
 
 /// Rectangles covering the text from `a` to `b` on `page` in reading order,
@@ -189,6 +196,74 @@ fn check(status: c_int) Error!void {
         shim.DOC_E_NOMEM => error.OutOfMemory,
         shim.DOC_E_PAGE => error.PageFailed,
         shim.DOC_E_RENDER => error.RenderFailed,
-        else => unreachable, // doc_page_size, doc_image_size, and doc_render return no other status.
+        else => unreachable, // doc_page_bounds and doc_render return no other status.
     };
+}
+
+const testing = std.testing;
+
+test imageSize {
+    try testing.expectEqual(ImageSize{ .width = 150, .height = 300 }, try imageSize(.init(100, 200), 1.5));
+    // Rounded outward from where the page starts, as MuPDF rounds: 0.4
+    // to 100.4 covers pixels 0 through 100.
+    const offset: PageSize = .{ .bounds = .{ .x0 = 0.4, .y0 = 0, .x1 = 100.4, .y1 = 10 } };
+    try testing.expectEqual(ImageSize{ .width = 101, .height = 10 }, try imageSize(offset, 1));
+    try testing.expectError(error.PageFailed, imageSize(.init(100, 0.001), 0.1));
+}
+
+/// One 100 x 100 pt page with a black square over its bottom-left quarter.
+/// No xref table: MuPDF rebuilds it, as it does for any damaged file.
+const test_pdf =
+    \\%PDF-1.4
+    \\1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+    \\2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+    \\3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >> endobj
+    \\4 0 obj << /Length 14 >> stream
+    \\0 0 50 50 re f
+    \\endstream endobj
+    \\trailer << /Root 1 0 R >>
+    \\%%EOF
+    \\
+;
+
+fn openTestPdf(path_buffer: []u8) !Document {
+    const path = try std.fmt.bufPrintSentinel(path_buffer, "/tmp/rdr-test-{d}.pdf", .{std.c.getpid()}, 0);
+    const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o600));
+    try testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    try testing.expectEqual(test_pdf.len, @as(usize, @intCast(std.c.write(fd, test_pdf, test_pdf.len))));
+    var message: [256]u8 = undefined;
+    return open(path, &message);
+}
+
+test "render draws straight into the caller's pixels" {
+    var path_buffer: [64]u8 = undefined;
+    const doc = try openTestPdf(&path_buffer);
+    defer doc.close();
+    defer _ = std.c.unlink(@ptrCast(&path_buffer));
+    try testing.expectEqual(1, doc.page_count);
+
+    const size = try doc.pageSize(0);
+    try testing.expectEqual(100, size.width());
+    try testing.expectEqual(100, size.height());
+    const image = try imageSize(size, 0.5);
+    try testing.expectEqual(ImageSize{ .width = 50, .height = 50 }, image);
+
+    var pixels: [50 * 50 * 3]u8 = @splat(0x7f);
+    try doc.render(0, 0.5, &pixels, image);
+    const pixel = struct {
+        fn at(bytes: []const u8, x: usize, y: usize) [3]u8 {
+            return bytes[(y * 50 + x) * 3 ..][0..3].*;
+        }
+    }.at;
+    // The square is at the bottom left of the image, and the rest is white.
+    try testing.expectEqual([3]u8{ 0, 0, 0 }, pixel(&pixels, 5, 45));
+    try testing.expectEqual([3]u8{ 0xff, 0xff, 0xff }, pixel(&pixels, 45, 5));
+    try testing.expectEqual([3]u8{ 0xff, 0xff, 0xff }, pixel(&pixels, 45, 45));
+
+    // A buffer of another size is cropped at the right and bottom, not
+    // shifted, so the top-left corner stays white.
+    var small: [10 * 10 * 3]u8 = @splat(0x7f);
+    try doc.render(0, 0.5, &small, .{ .width = 10, .height = 10 });
+    for (0..small.len) |index| try testing.expectEqual(0xff, small[index]);
 }

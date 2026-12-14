@@ -27,22 +27,22 @@ enum {
 
 typedef struct doc doc;
 
-// A rendered page: packed 8-bit RGB, 3 bytes per pixel, rows of exactly
-// w * 3 bytes. Release with doc_pixmap_drop.
-typedef struct doc_pixmap {
-    const unsigned char *samples;
-    int w;
-    int h;
-    void *owner;
-} doc_pixmap;
+// x0 <= x1 and y0 <= y1, all finite.
+typedef struct doc_rect {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+} doc_rect;
 
 // Sets *page_count to at least 1. On failure, writes MuPDF's reason to
 // message as a NUL-terminated string, truncated to message_len bytes.
 int doc_open(const char *path, doc **out, int *page_count, char *message, size_t message_len);
 void doc_close(doc *d);
 
-// Page size in points (1/72 inch).
-int doc_page_size(doc *d, int page, float *w_pt, float *h_pt);
+// The page's bounds in points (1/72 inch), in the page's own coordinates:
+// x0 and y0 need not be 0. Both sides are positive.
+int doc_page_bounds(doc *d, int page, doc_rect *bounds);
 
 // One table of contents entry. Entries come in reading order (a pre-order
 // walk of the tree): depth is 0 for the first entry and grows by at most 1
@@ -69,15 +69,20 @@ typedef struct doc_outline_item {
 // outline again. DOC_E_NOMEM is not, so a later call tries again.
 int doc_outline(doc *d, doc_outline_item **items, int *count);
 
-// The size in pixels of the image doc_render makes for page at scale,
-// without rendering it: both round the scaled page bounds the same way.
-int doc_image_size(doc *d, int page, float scale, int *w, int *h);
+// The size in pixels of a page with these bounds rendered at scale, rounded
+// as MuPDF rounds its own page images. Pure: loads nothing and cannot throw.
+// DOC_E_PAGE if a side rounds to less than a pixel.
+int doc_image_size(doc_rect bounds, float scale, int *w, int *h);
 
-int doc_render(doc *d, int page, float scale, doc_pixmap *out);
-void doc_pixmap_drop(doc *d, doc_pixmap *pixmap);
+// Renders page at scale into samples: packed 8-bit RGB, 3 bytes per pixel,
+// rows of exactly w * 3 bytes, w * h * 3 bytes in all. w and h are positive
+// and normally what doc_image_size gives; the image is cropped or padded
+// with white at the right and bottom if they differ. samples stays the
+// caller's, so the page can be drawn straight into shared memory.
+int doc_render(doc *d, int page, float scale, unsigned char *samples, int w, int h);
 
 // Text selection. Points and rectangles are in points (1/72 inch) from the
-// top-left corner of the page, the space doc_page_size measures, so the
+// top-left corner of the page, the space doc_page_bounds measures, so the
 // caller can map them to a page image by multiplying by its render scale.
 // The page's text is extracted by the first call for that page and kept
 // until a call for another page or doc_close. Callers pass finite points.
@@ -85,14 +90,6 @@ typedef struct doc_point {
     float x;
     float y;
 } doc_point;
-
-// x0 <= x1 and y0 <= y1, all finite.
-typedef struct doc_rect {
-    float x0;
-    float y0;
-    float x1;
-    float y1;
-} doc_rect;
 
 // Rectangles covering the text from a to b in reading order, roughly one
 // per line, written to rects. Sets *count to at most rects_max; a selection
